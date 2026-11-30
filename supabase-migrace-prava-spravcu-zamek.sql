@@ -120,16 +120,16 @@ begin
       ('attendance',            null,                                                   array['dochazka'],                                       true),
       ('weekly_hour_sheets',    array['dochazka','faktury-archiv','pracovnici'],        array['dochazka'],                                       true),
       ('puntiky',               null,                                                   array['dochazka'],                                       true),
-      ('poznamky_dne',          null,                                                   array['dochazka'],                                       false),
-      ('teams',                 null,                                                   array['tymy','ubytovani','provize'],                     false),
+      ('poznamky_dne',          array['dochazka'],                                                   array['dochazka'],                                       false),
+      ('teams',                 null,                                                   array['tymy'],                                           false),
       ('subteams',              null,                                                   array['tymy'],                                           false),
       ('team_assignments',      null,                                                   array['tymy','pracovnici'],                              false),
       ('skupinky',              null,                                                   array['tymy','ubytovani'],                               false),
       ('skupinky_lide',         null,                                                   array['tymy','ubytovani'],                               false),
       ('skupinky_presuny',      null,                                                   array['tymy','ubytovani'],                               false),
       ('ubytovani_kody',        null,                                                   array['ubytovani'],                                      true),
-      ('companies',             null,                                                   array['faktury','tymy'],                                 false),
-      ('plan_mmi',              null,                                                   array['plan-mmi'],                                       false),
+      ('companies',             null,                                                   array['faktury'],                                        false),
+      ('plan_mmi',              array['plan-mmi'],                                                   array['plan-mmi'],                                       false),
       ('vacations',             null,                                                   array['kalendar','pracovnici'],                          true),
       ('worker_commissions',    array['provize'],                                       array['provize'],                                        true),
       ('provize_payments',      array['provize','faktury-archiv'],                      array['provize','faktury-archiv'],                       true),
@@ -148,7 +148,7 @@ begin
       ('client_link_teams',     array['odkazy'],                                        array['odkazy'],                                         false),
       ('client_link_weeks',     array['odkazy'],                                        array['odkazy'],                                         false),
       ('client_link_workers',   array['odkazy'],                                        array['odkazy'],                                         false),
-      ('notifications',         null,                                                   array['zpravy','chat','dokumenty','smlouvy','pracovnici','dashboard'], true),
+      ('notifications',         null,                                                   array['zpravy','chat','dokumenty','smlouvy','pracovnici'], true),
       ('chat_messages',         array['chat'],                                          array['chat'],                                           true),
       ('announcements',         null,                                                   array['oznameni'],                                       false),
       ('site_photos',           null,                                                   array['fotky'],                                          true),
@@ -184,15 +184,19 @@ begin
 end $zuzeni$;
 
 -- Sdílené značky: zápis podle druhu klíče (čtení nezužovat).
-drop policy if exists "prava_sekci_vlozit" on public.doc_alert_dismissals;
-drop policy if exists "prava_sekci_upravit" on public.doc_alert_dismissals;
-drop policy if exists "prava_sekci_smazat" on public.doc_alert_dismissals;
-create policy "prava_sekci_vlozit" on public.doc_alert_dismissals as restrictive for insert to authenticated
-  with check (public.smi_znacka(dismiss_key));
-create policy "prava_sekci_upravit" on public.doc_alert_dismissals as restrictive for update to authenticated
-  using (public.smi_znacka(dismiss_key)) with check (public.smi_znacka(dismiss_key));
-create policy "prava_sekci_smazat" on public.doc_alert_dismissals as restrictive for delete to authenticated
-  using (public.smi_znacka(dismiss_key));
+do $znacky$
+begin
+  if to_regclass('public.doc_alert_dismissals') is null then return; end if;
+  drop policy if exists "prava_sekci_vlozit" on public.doc_alert_dismissals;
+  drop policy if exists "prava_sekci_upravit" on public.doc_alert_dismissals;
+  drop policy if exists "prava_sekci_smazat" on public.doc_alert_dismissals;
+  create policy "prava_sekci_vlozit" on public.doc_alert_dismissals as restrictive for insert to authenticated
+    with check (public.smi_znacka(dismiss_key));
+  create policy "prava_sekci_upravit" on public.doc_alert_dismissals as restrictive for update to authenticated
+    using (public.smi_znacka(dismiss_key)) with check (public.smi_znacka(dismiss_key));
+  create policy "prava_sekci_smazat" on public.doc_alert_dismissals as restrictive for delete to authenticated
+    using (public.smi_znacka(dismiss_key));
+end $znacky$;
 
 -- Profily: nový člověk / smazání jen s Pracovníky (nebo Čekajícími registracemi);
 -- vlastní profil vždy.
@@ -204,7 +208,8 @@ create policy "prava_sekci_smazat" on public.profiles as restrictive for delete 
   using ((select public.smi_sekce(array['pracovnici','cekajici-registrace'], true)));
 
 -- Profily: úprava CIZÍHO profilu podle sloupců (stejně jako v aplikaci,
--- pravaSloupceProfilu). Peníze jen s Provizemi „upravuje".
+-- pravaSloupceProfilu). Peníze (hodinovka, provize) jen s Provizemi „upravuje" —
+-- i na vlastním profilu a i při založení nového člověka.
 create or replace function public.profiles_zamek_sekci()
 returns trigger
 language plpgsql
@@ -214,18 +219,24 @@ as $$
 declare
   v_prava jsonb;
   v_role text;
+  v_vlastni boolean;
   r record;
   v_sekce text[];
 begin
-  if auth.uid() is null or old.id = auth.uid() then return new; end if;
+  if auth.uid() is null then return new; end if;
   select p.role, p.prava_spravce into v_role, v_prava from public.profiles p where p.id = auth.uid();
   if v_role is distinct from 'admin' or v_prava is null then return new; end if;
+  v_vlastni := (case when tg_op = 'UPDATE' then old.id else new.id end) = auth.uid();
   for r in
-    select n.key from jsonb_each(to_jsonb(new)) n join jsonb_each(to_jsonb(old)) o using (key)
-     where n.value is distinct from o.value
+    select n.key, n.value as nova
+      from jsonb_each(to_jsonb(new)) n
+      left join jsonb_each(case when tg_op = 'UPDATE' then to_jsonb(old) else '{}'::jsonb end) o using (key)
+     where case when tg_op = 'UPDATE' then n.value is distinct from o.value
+                else n.value not in ('null'::jsonb, 'false'::jsonb, '""'::jsonb, '0'::jsonb) end
   loop
     v_sekce := case
       when r.key ~ '^(hourly_rate|provize|commission|sazba|eur_czk_rate)' then array['provize']
+      when tg_op = 'INSERT' or v_vlastni then null     -- založení a vlastní profil: hlídají se jen peníze
       when r.key in ('prava_spravce', 'role') then array[]::text[]
       when r.key in ('team_id', 'subteam_id') then array['tymy', 'pracovnici']
       when r.key ~ '^(is_active|registration_status|pristup_odebran|odebrani_pristupu)' then array['pristupy', 'cekajici-registrace', 'pracovnici']
@@ -246,7 +257,7 @@ end $$;
 
 drop trigger if exists profiles_zamek_sekci_trg on public.profiles;
 create trigger profiles_zamek_sekci_trg
-  before update on public.profiles
+  before insert or update on public.profiles
   for each row execute function public.profiles_zamek_sekci();
 
 -- Docházka dne: peníze (ruční částka výplaty, den bez výplaty, den bez provize) jen
@@ -292,15 +303,19 @@ begin
 end $penize$;
 
 -- Úschovny souborů: nahrání, přepsání a smazání podle sekce.
-drop policy if exists "prava_sekci_vlozit" on storage.objects;
-drop policy if exists "prava_sekci_upravit" on storage.objects;
-drop policy if exists "prava_sekci_smazat" on storage.objects;
-create policy "prava_sekci_vlozit" on storage.objects as restrictive for insert to authenticated
-  with check (public.smi_uschovna(bucket_id));
-create policy "prava_sekci_upravit" on storage.objects as restrictive for update to authenticated
-  using (public.smi_uschovna(bucket_id)) with check (public.smi_uschovna(bucket_id));
-create policy "prava_sekci_smazat" on storage.objects as restrictive for delete to authenticated
-  using (public.smi_uschovna(bucket_id));
+do $uschovna$
+begin
+  if to_regclass('storage.objects') is null then return; end if;
+  drop policy if exists "prava_sekci_vlozit" on storage.objects;
+  drop policy if exists "prava_sekci_upravit" on storage.objects;
+  drop policy if exists "prava_sekci_smazat" on storage.objects;
+  create policy "prava_sekci_vlozit" on storage.objects as restrictive for insert to authenticated
+    with check (public.smi_uschovna(bucket_id));
+  create policy "prava_sekci_upravit" on storage.objects as restrictive for update to authenticated
+    using (public.smi_uschovna(bucket_id)) with check (public.smi_uschovna(bucket_id));
+  create policy "prava_sekci_smazat" on storage.objects as restrictive for delete to authenticated
+    using (public.smi_uschovna(bucket_id));
+end $uschovna$;
 
 commit;
 
