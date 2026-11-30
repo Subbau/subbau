@@ -50900,8 +50900,8 @@ async function openWorkerModal(id) {
   document.getElementById('worker-modal').style.display = 'flex'
   document.body.style.overflow = 'hidden'
 
-  if (smiVidetZalozkuKarty('dokumenty')) loadWdDocs(id)
-  if (smiVidetZalozkuKarty('smlouvy')) loadWdContracts(id)
+  loadWdDocs(id)            // samy si hlídají práva (a bez práva vyprázdní starý seznam)
+  loadWdContracts(id)
   loadWorkerAccommodation(w)
   if (smiVidetZalozkuKarty('finance')) loadWorkerInvoiceCustomer(w)
   pravaVKartePracovnika()
@@ -51506,6 +51506,9 @@ function wdTab(name, btn) {
   if(btn) btn.classList.add('on')
   if(name==='dochazka') loadWdAttendance()
   if(name==='smlouvy') loadWdContracts(currentWorkerId)
+  // Doklady se načítají při otevření karty; omezenému správci, kterému se právo mezitím
+  // vrátilo, až tady — jinak by v seznamu nic nebylo.
+  if(name==='dokumenty' && jeOmezenySpravce()) loadWdDocs(currentWorkerId)
   if(name==='finance') { naplnVyberZamestnavatele(currentWorkerProfile); loadWdFinance(); if(currentWorkerProfile) { loadWorkerInvoiceCustomer(currentWorkerProfile); loadWdInvoiceForm(currentWorkerProfile) } }
   if(name==='dovolena') loadWdVacations()
 }
@@ -53913,6 +53916,9 @@ async function adminNastavBezRidicaku(wid, el) {
 }
 
 async function loadWdDocs(id) {
+  // Práva správců (kontrola Codexem 30. 11. 2026): kdo Doklady nevidí, tomu se nenačtou
+  // žádnou cestou (ani obnovou na pozadí) a seznam po předchozím člověku se vyprázdní.
+  if (!smiVidetZalozkuKarty('dokumenty')) { const prazdny = document.getElementById('wd-docs-list'); if (prazdny) prazdny.innerHTML = ''; return }
   const widDocs = id || currentWorkerId
   // Doklady a stav řidičáku se ptají SOUČASNĚ (dřív druhý dotaz až po prvním — o obrátku víc při otevření karty).
   const pRidicak = Promise.resolve(sb.from('profiles').select('bez_ridicaku').eq('id', widDocs).maybeSingle()).catch(e => ({ data: null, error: e || { message: 'chyba' }, vyjimka: e }))
@@ -54121,6 +54127,8 @@ async function rejectDocWd(id, workerId) {
 }
 
 async function loadWdContracts(id) {
+  // Práva správců: kdo Smlouvy nevidí, tomu se nenačtou žádnou cestou; starý seznam se vyprázdní.
+  if (!smiVidetZalozkuKarty('smlouvy')) { const prazdny = document.getElementById('wd-contracts-list'); if (prazdny) prazdny.innerHTML = ''; return }
   const widSml = id || currentWorkerId
   const { data, error: chybaSml } = await sb.from('contracts').select('*').eq('worker_id', widSml)
   if (String(widSml) !== String(currentWorkerId)) return   // mezitím se otevřel jiný pracovník

@@ -45,9 +45,10 @@ function zNasiStranky(req) {
 async function uklidUcet(id, hl, kdo) {
   try {
     const r = await fetch(`${P.SUPABASE_URL}/auth/v1/admin/users/${encodeURIComponent(id)}`, { method: 'DELETE', headers: hl, signal: AbortSignal.timeout(8000) });
-    if (!r.ok) await zapisChybuServeru('admin-novy-spravce', 'Nepovedený účet správce se nepodařilo uklidit (HTTP ' + r.status + ') — zůstal v Auth bez profilu', { krok: 'uklid', stav: r.status, ucet: kdo });
+    // ucet = účet, který zůstal viset (ten je potřeba v Supabase smazat ručně), ne ten, kdo zakládal.
+    if (!r.ok) await zapisChybuServeru('admin-novy-spravce', 'Nepovedený účet správce se nepodařilo uklidit (HTTP ' + r.status + ') — zůstal v Auth bez profilu', { krok: 'uklid', stav: r.status, ucet: id });
   } catch (e) {
-    await zapisChybuServeru('admin-novy-spravce', 'Úklid nepovedeného účtu správce spadl (' + ((e && e.name) || 'chyba') + ') — účet zůstal v Auth bez profilu', { krok: 'uklid', kod: (e && e.name) || undefined, ucet: kdo });
+    await zapisChybuServeru('admin-novy-spravce', 'Úklid nepovedeného účtu správce spadl (' + ((e && e.name) || 'chyba') + ') — účet zůstal v Auth bez profilu', { krok: 'uklid', kod: (e && e.name) || undefined, ucet: id });
   }
 }
 
