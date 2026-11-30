@@ -9904,12 +9904,20 @@ async function _initAppInner(user) {
 // Dokud ověření neproběhne, _sbFetch nepustí žádný dotaz na data (window._mfaCeka).
 // Týká se jen správců. V ukázce (prázdné SUPABASE_URL) se neověřuje.
 const MFA_PLATNOST_MS = 7 * 24 * 3600 * 1000
-// Kdy se tahle relace naposled ověřila kódem (ms), nebo 0. Bere se z relace podepsané serverem.
-async function mfaOverenoKdy() {
+// Je tahle relace ověřená kódem před méně než týdnem? Čas kódu i „teď" bere ze serveru
+// (amr a iat v klíči relace) — posunuté hodiny v počítači na tom nic nezmění (Codex 30. 11.).
+async function mfaPlatne() {
   const { data: aal, error } = await sb.auth.mfa.getAuthenticatorAssuranceLevel()
   if (error) throw error
-  if (!aal || aal.currentLevel !== 'aal2') return 0
-  return ((aal.currentAuthenticationMethods || []).filter(m => m.method === 'totp').map(m => Number(m.timestamp) * 1000).sort((a, b) => b - a)[0]) || 0
+  if (!aal || aal.currentLevel !== 'aal2') return false
+  const kod = ((aal.currentAuthenticationMethods || []).filter(m => m.method === 'totp').map(m => Number(m.timestamp)).sort((a, b) => b - a)[0]) || 0
+  if (!kod) return false
+  let iat = 0
+  try { const { data: rel } = await sb.auth.getSession(); const t = rel && rel.session && rel.session.access_token; iat = Number(JSON.parse(atob(t.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).iat) || 0 } catch (e) { iat = 0 }
+  // „Teď" = pozdější z hodin počítače a vydání klíče serverem (klíč se obnovuje každou hodinu).
+  const ted = Math.max(Date.now() / 1000, iat)
+  if (kod > ted + 300) return false                       // kód „z budoucnosti" = něco nesedí
+  return ted - kod < MFA_PLATNOST_MS / 1000
 }
 // true = smí rovnou do správy; false = ukázala se obrazovka ověření (ta po úspěchu otevře správu sama).
 async function mfaBrana(profile) {
@@ -9921,10 +9929,12 @@ async function mfaBrana(profile) {
     const { data: f, error } = await sb.auth.mfa.listFactors()
     if (error) throw error
     const overene = ((f && f.all) || []).filter(x => x.factor_type === 'totp' && x.status === 'verified')
+    if (!currentUser || currentUser.id !== uid) return false
     if (!overene.length) { mfaUkaz('nastavit', profile); return false }
     const faktor = overene[0]
-    const kdy = await mfaOverenoKdy()
-    if (kdy && Date.now() - kdy < MFA_PLATNOST_MS) { window._mfaCeka = false; mfaHlidej(); return true }
+    const platne = await mfaPlatne()
+    if (!currentUser || currentUser.id !== uid) return false            // mezitím odhlášen / jiný účet
+    if (platne) { window._mfaCeka = false; mfaHlidej(); return true }
     mfaUkaz('overit', profile, faktor.id)
     return false
   } catch (e) {
@@ -9934,6 +9944,9 @@ async function mfaBrana(profile) {
   }
 }
 function mfaUkaz(rezim, profile, faktorId, chybaPredtim) {
+  // Pozdní odpověď po odhlášení nesmí bránu vykreslit přes přihlašovací formulář.
+  const login = document.getElementById('login')
+  if (!currentUser || (login && login.style.display === 'flex')) return
   if (window.skryjBoot) window.skryjBoot()
   const stare = document.getElementById('mfa-brana'); if (stare) stare.remove()
   const ov = document.createElement('div')
@@ -9951,7 +9964,7 @@ function mfaUkaz(rezim, profile, faktorId, chybaPredtim) {
       <button type="button" onclick="mfaOdhlasit()" style="width:100%;margin-top:10px;padding:11px;border:1.5px solid #d8cfc2;border-radius:11px;background:#fff;color:#4a4038;font-size:14px;font-weight:700;font-family:inherit;cursor:pointer">Odhlásit se</button>`
   } else if (rezim === 'overit') {
     obsah = `<h3 style="margin:0 0 8px;font-size:20px">🔐 Ověření správce</h3>
-      <p style="font-size:14px;line-height:1.5;color:#4a4038;margin:0 0 14px">Otevřete v telefonu aplikaci <b>Google Authenticator</b> nebo <b>Microsoft Authenticator</b> a opište šestimístné číslo u řádku <b>Moje Stavba</b>. Na tomhle zařízení se pak týden nebudeme ptát.</p>
+      <p style="font-size:14px;line-height:1.5;color:#4a4038;margin:0 0 14px">Otevřete v telefonu aplikaci <b>Google Authenticator</b> nebo <b>Microsoft Authenticator</b> a opište šestimístné číslo u řádku <b>Moje Stavba</b>. Dokud se neodhlásíte, zeptáme se zase za týden.</p>
       ${kodPole}${tlacitka}
       <p style="font-size:12px;color:#8a7f72;margin:14px 0 0">Ztratili jste telefon? Ať vám plný správce v Přístupech → Správci vynuluje dvoufázové ověření.</p>`
   } else {
@@ -10032,18 +10045,20 @@ async function mfaOvereni() {
   finally { _mfaBezi = false; if (tl.isConnected) { tl.disabled = false; tl.textContent = 'Ověřit a pokračovat' } }
 }
 // Otevřená správa po týdnu od ověření: zamknout (přenačtení → brána chce kód). Kontroluje se
-// každých 5 minut a při návratu do záložky.
+// každou minutu a při návratu do záložky.
 let _mfaHlidacInt = null
 function mfaHlidej() {
   if (_mfaHlidacInt || !SUPABASE_URL) return
   const kontrola = async () => {
     try {
       if (window._mfaCeka || document.visibilityState !== 'visible' || !currentUser || !currentProfile || currentProfile.role !== 'admin') return
-      const kdy = await mfaOverenoKdy()
-      if (!kdy || Date.now() - kdy >= MFA_PLATNOST_MS) { window._mfaCeka = true; location.reload() }
-    } catch (e) { console.warn('[ověření] hlídač:', e && e.message) }
+      if (!(await mfaPlatne())) { window._mfaCeka = true; location.reload() }
+    } catch (e) {
+      // Ověření nejde přečíst → radši zamknout (nové načtení se zeptá znovu).
+      console.warn('[ověření] hlídač:', e && e.message); window._mfaCeka = true; location.reload()
+    }
   }
-  _mfaHlidacInt = setInterval(kontrola, 5 * 60000)
+  _mfaHlidacInt = setInterval(kontrola, 60000)
   document.addEventListener('visibilitychange', kontrola)
 }
 function mfaOdhlasit() { const ov = document.getElementById('mfa-brana'); if (ov) ov.remove(); try { doLogout() } catch (e) { location.reload() } }
