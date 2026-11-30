@@ -9855,6 +9855,9 @@ async function _initAppInner(user) {
 
   // Nemá přístup do aplikace — buď registrace ještě není schválená,
   // nebo mu admin přístup odebral v sekci Přístupy (registration_status='removed').
+  // Omezený správce s vypnutým přístupem (Přístupy → Správci) se do správy nedostane.
+  // Plný správce se takhle zamknout nedá — jako dosud.
+  if (role === 'admin' && profile.is_active === false && profile.prava_spravce && typeof profile.prava_spravce === 'object') { showPending('removed'); return }
   if (!profile.is_active && role !== 'admin') {
     showPending(profile.registration_status === 'pending' ? 'pending'
       : (profile.pristup_odebran_na_zadost_at ? 'odebrano' : 'removed'))
@@ -10420,22 +10423,21 @@ function showAdmin(profile) {
   loadWorkers()
   loadAttendanceWorkers()
   loadTeams()
-  loadDocuments()
+  // Práva správců (30. 11. 2026): data sekcí, které omezený správce nevidí, se při startu nenačítají.
+  if (smiVidetSekci('dokumenty')) loadDocuments()
   loadCompanies()
   // Složka faktur (až 10 000 řádků, desítky MB) se při startu NEčte — načte se, až se otevře (sv('faktury-archiv')).
   setKWChip()
-  checkDocumentAlerts()
-  loadNotifWorkers()
-  loadNotifHistory()
-  loadContractWorkers()
-  loadAdminContracts()
+  if (smiVidetSekci('dokumenty')) checkDocumentAlerts()
+  if (smiVidetSekci('zpravy')) { loadNotifWorkers(); loadNotifHistory() }
+  if (smiVidetSekci('smlouvy')) { loadContractWorkers(); loadAdminContracts() }
   loadActiveAnnouncements()
-  loadAdminChatList()
-  loadDocumentAlertsStat()
-  updateAdminChatBadge()
-  loadChatAlerts()
+  if (smiVidetSekci('chat')) loadAdminChatList()
+  if (smiVidetSekci('dokumenty')) loadDocumentAlertsStat()
+  if (smiVidetSekci('chat')) { updateAdminChatBadge(); loadChatAlerts() }
   if (window._adminChatBadgeInt) clearInterval(window._adminChatBadgeInt)
   window._adminChatBadgeInt = setInterval(() => {
+    if (!smiVidetSekci('chat')) return
     updateAdminChatBadge()
     if (_activeAdminView() === 'dashboard') loadChatAlerts()
   }, 20000)
@@ -10443,8 +10445,8 @@ function showAdmin(profile) {
   // Hned po přihlášení si zapamatuj současný stav, ať se hlásí opravdu jen nové registrace.
   _lastPendingCount = null
   if (window._adminPendingInt) clearInterval(window._adminPendingInt)
-  refreshPendingRegistrations()
-  window._adminPendingInt = setInterval(refreshPendingRegistrations, 30000)
+  if (smiVidetSekci('cekajici-registrace')) refreshPendingRegistrations()
+  window._adminPendingInt = setInterval(() => { if (smiVidetSekci('cekajici-registrace')) refreshPendingRegistrations() }, 30000)
   // Pruh „odebírá přístup": zbývající čas a barva se přepočítávají každou minutu.
   if (window._adminOdebraniInt) clearInterval(window._adminOdebraniInt)
   window._adminOdebraniInt = setInterval(odebraniPristupuTik, 60000)
@@ -12051,7 +12053,8 @@ let _spravci = []
 async function nactiSpravce() {
   const karta = document.getElementById('spravci-karta'), seznam = document.getElementById('spravci-seznam')
   if (!karta || !seznam) return
-  if (!jePlnySpravce()) { karta.style.display = 'none'; return }
+  // Bez migrace sloupec prava_spravce v profilu není → karta se neukazuje a databáze se na něj neptá.
+  if (!jePlnySpravce() || !currentProfile || !('prava_spravce' in currentProfile)) { karta.style.display = 'none'; return }
   const { data, error } = await sb.from('profiles').select('id, full_name, email, is_active, prava_spravce, last_seen_at').eq('role', 'admin').order('full_name')
   // Sloupec prava_spravce ještě není (migrace neproběhla) → karta se neukazuje vůbec.
   if (error) { karta.style.display = 'none'; if (!/42703|prava_spravce/.test(String(error.code) + ' ' + String(error.message))) console.warn('[správci] načtení:', error.message); return }
@@ -12071,7 +12074,7 @@ async function nactiSpravce() {
       <div style="display:flex;gap:6px;flex-wrap:wrap">${ja1 ? '' : `
         <button type="button" style="${tl}" onclick="spravceOtevri('${jsStr(a.id)}')">Práva</button>
         ${prava ? `<button type="button" style="${tl}" onclick="spravceNoveHeslo('${jsStr(a.id)}')">Nové heslo</button>` : ''}
-        <button type="button" style="${tl}" onclick="spravcePrepniPristup('${jsStr(a.id)}', ${a.is_active === false ? 'true' : 'false'})">${a.is_active === false ? 'Zapnout přístup' : 'Vypnout přístup'}</button>`}
+        ${prava || a.is_active === false ? `<button type="button" style="${tl}" onclick="spravcePrepniPristup('${jsStr(a.id)}', ${a.is_active === false ? 'true' : 'false'})">${a.is_active === false ? 'Zapnout přístup' : 'Vypnout přístup'}</button>` : ''}`}
       </div>
     </div>`
   }).join('') || '<div style="padding:14px 16px;color:var(--text3)">Žádní správci</div>'
@@ -37281,6 +37284,10 @@ function pravaBezPenez(url, metoda, telo) {
       if (!r || typeof r !== 'object') return null
       const penize = Object.keys(r).filter(jePenize)
       if (!penize.length) continue
+      // Docházka: vyjmout jde jen „žádná výjimka" (prázdná částka, nezaškrtnuto). Den, který nese
+      // ruční částku, srážku nebo je bez výplaty/provize, by po úpravě hodin zůstal se starou
+      // částkou — takový zápis se nechá být a celý ho odmítne pravaZakazZapisu.
+      if (jePenize === pravaJePenizeDochazky && penize.some(k => !(r[k] === null || r[k] === undefined || r[k] === false || r[k] === ''))) return null
       if (Object.keys(r).filter(k => k !== 'id' && !jePenize(k)).length === 0) return null      // jen peníze → odmítne se celé
       for (const k of penize) { delete r[k]; vyjmute.add(k) }
       zmena = true
@@ -37327,8 +37334,8 @@ function pravaZakazZapisu(url, metoda, telo) {
       return klice.every(k => smiUpravitNekterou(pravaSekceZnacky(k))) ? '' : NE
     }
     if (tab === 'attendance' && !smiUpravitSekci('provize') && (m === 'POST' || m === 'PATCH')) {
-      // Co z peněz zbylo po pravaBezPenez (řádek jen s penězi), bez Provizí neprojde.
-      try { const j = JSON.parse(typeof telo === 'string' ? telo : '{}'); if ((Array.isArray(j) ? j : [j]).some(r => Object.keys(r || {}).some(pravaJePenizeDochazky))) return NE } catch (e) { return NE }
+      // Co z peněz zbylo po pravaBezPenez (jen peníze, nebo den s ruční výplatou / srážkou), bez Provizí neprojde.
+      try { const j = JSON.parse(typeof telo === 'string' ? telo : '{}'); if ((Array.isArray(j) ? j : [j]).some(r => Object.keys(r || {}).some(pravaJePenizeDochazky))) return 'Tenhle den má ruční výplatu, srážku nebo je bez výplaty či provize — upravit ho smí jen správce s právem Provize.' } catch (e) { return NE }
     }
     const s = PRAVA_TABULKY[tab]
     if (s === '*') return ''
@@ -37363,9 +37370,17 @@ function pravaVKartePracovnika() {
     const karta = document.getElementById('wdt-profil')
     const sazba = document.getElementById('wd-rate')
     if (sazba && sazba.parentElement) sazba.parentElement.classList.add('prava-penize')
+    // Peníze (sazba v profilu, záložka Finance) jen ke čtení, dokud správce nemá Provize na „upravuje".
+    const penizeCist = jeOmezenySpravce() && !smiUpravitSekci('provize')
+    for (const el of [sazba, ...document.querySelectorAll('#wdt-finance input, #wdt-finance select, #wdt-finance textarea')]) {
+      if (!el) continue
+      if (penizeCist) { if (!el.disabled) { el.disabled = true; el.dataset.pravaPenize = '1' } }
+      else if (el.dataset.pravaPenize) { el.disabled = false; delete el.dataset.pravaPenize }
+    }
     if (!karta) return
     const jenCist = jeOmezenySpravce() && !smiUpravitSekci('pracovnici')
     for (const el of karta.querySelectorAll('input, select, textarea')) {
+      if (el.dataset.pravaPenize) continue
       if (jenCist) { if (!el.disabled) { el.disabled = true; el.dataset.pravaZamceno = '1' } }
       else if (el.dataset.pravaZamceno) { el.disabled = false; delete el.dataset.pravaZamceno }
     }
@@ -39561,13 +39576,15 @@ async function pingPresence(userId) {
     const { data, error } = await sb.from('profiles')
       .update({ last_seen_at: new Date().toISOString() })
       .eq('id', userId)
-      .select((sPristupem ? 'id, last_seen_at, is_active, odebrani_pristupu_zadost_at, pristup_odebran_na_zadost_at' : 'id, last_seen_at') + (sPravy ? ', prava_spravce' : ''))
+      .select((sPristupem ? 'id, last_seen_at, is_active, odebrani_pristupu_zadost_at, pristup_odebran_na_zadost_at' : 'id, last_seen_at') + (sPravy ? ', prava_spravce' + (sPristupem ? '' : ', is_active') : ''))
     if (error) { console.warn('[heartbeat] zápis selhal:', error.message); heartbeatDoDeniku('chyba', error); return }
     if (!data || !data.length) { console.warn('[heartbeat] UPDATE neovlivnil žádný řádek (RLS?) pro', userId); heartbeatDoDeniku('nic', null) }
     else {
       _heartbeatSelhani = 0; console.log('[heartbeat] last_seen_at zapsáno:', data[0].last_seen_at)
       if (sPristupem) try { odebraniPristupuZHeartbeatu(userId, data[0], odeslano) } catch (x) { console.warn('[heartbeat] stav přístupu:', x && x.message) }
       // Plný správce mezitím změnil práva → nabídka a sekce se srovnají bez nového přihlášení.
+      // Omezenému správci mezitím vypnuli přístup → ven ze správy (nové načtení skončí na „přístup pozastaven").
+      if (sPravy && data[0].is_active === false && data[0].prava_spravce && currentUser && currentUser.id === userId) { try { location.reload() } catch (x) { console.warn('[heartbeat] vypnutý přístup:', x && x.message) } return }
       const stejne = x => (x && typeof x === 'object') ? JSON.stringify(Object.keys(x).sort().map(k => [k, x[k]])) : 'null'
       if (sPravy && currentProfile && currentUser && currentUser.id === userId && stejne(data[0].prava_spravce) !== stejne(currentProfile.prava_spravce)) {
         currentProfile.prava_spravce = data[0].prava_spravce || null
@@ -54408,13 +54425,13 @@ async function loadWdAttendance() {
     const nezaplaceno = !!r.bez_vyplaty
     const duvod = r.vyplata_poznamka ? ' — ' + r.vyplata_poznamka : ''
     const vyjimkaOdznak = nezaplaceno
-      ? `<span title="Nefakturuje se${escAttr(duvod)}" style="margin-left:6px;font-size:9.5px;font-weight:800;letter-spacing:.04em;color:var(--red);background:var(--red-l);border-radius:5px;padding:1px 5px;text-decoration:none;white-space:nowrap">NEPLACENO</span>`
+      ? `<span class="prava-penize" title="Nefakturuje se${escAttr(duvod)}" style="margin-left:6px;font-size:9.5px;font-weight:800;letter-spacing:.04em;color:var(--red);background:var(--red-l);border-radius:5px;padding:1px 5px;text-decoration:none;white-space:nowrap">NEPLACENO</span>`
       : (r.bez_provize_den
-        ? `<span title="Za tenhle den nemáme provizi${escAttr(duvod)}" style="margin-left:6px;font-size:9.5px;font-weight:800;color:var(--amber);background:var(--amber-l);border-radius:5px;padding:1px 5px;white-space:nowrap">BEZ PROVIZE</span>`
+        ? `<span class="prava-penize" title="Za tenhle den nemáme provizi${escAttr(duvod)}" style="margin-left:6px;font-size:9.5px;font-weight:800;color:var(--amber);background:var(--amber-l);border-radius:5px;padding:1px 5px;white-space:nowrap">BEZ PROVIZE</span>`
         : (srazkaZaPuntikyHodin(r)
-          ? `<span title="Srážka ${srazkaZaPuntikyHodin(r)} h za černé puntíky — hodiny zůstávají, fakturuje se o ${srazkaZaPuntikyHodin(r)} h méně (${(Number(r.vyplata_castka)||0).toFixed(2)} €)" style="margin-left:6px;font-size:9.5px;font-weight:800;color:var(--red);background:var(--red-l);border-radius:5px;padding:1px 5px;white-space:nowrap">−${srazkaZaPuntikyHodin(r)} h ⚫</span>`
+          ? `<span class="prava-penize" title="Srážka ${srazkaZaPuntikyHodin(r)} h za černé puntíky — hodiny zůstávají, fakturuje se o ${srazkaZaPuntikyHodin(r)} h méně (${(Number(r.vyplata_castka)||0).toFixed(2)} €)" style="margin-left:6px;font-size:9.5px;font-weight:800;color:var(--red);background:var(--red-l);border-radius:5px;padding:1px 5px;white-space:nowrap">−${srazkaZaPuntikyHodin(r)} h ⚫</span>`
         : (r.vyplata_castka != null
-          ? `<span title="Ručně nastavená částka${escAttr(duvod)}" style="margin-left:6px;font-size:9.5px;font-weight:800;color:var(--amber);background:var(--amber-l);border-radius:5px;padding:1px 5px;white-space:nowrap">${(Number(r.vyplata_castka)||0).toFixed(0)} €</span>`
+          ? `<span class="prava-penize" title="Ručně nastavená částka${escAttr(duvod)}" style="margin-left:6px;font-size:9.5px;font-weight:800;color:var(--amber);background:var(--amber-l);border-radius:5px;padding:1px 5px;white-space:nowrap">${(Number(r.vyplata_castka)||0).toFixed(0)} €</span>`
           : '')))
     // Třídy wa-* a data-l: na telefonu se z řádku stane kartička dne (viz
     // .wd-att-tabulka v CSS). Na počítači se tabulka nemění.

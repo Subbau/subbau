@@ -21,6 +21,7 @@ const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
 // spadla, se zapíše i na serveru — appka se o tom dozví jen jako „sent:false"
 // a kancelář by jinak nevěděla, proč faktury nechodí.
 const { zapisChybuServeru } = require('./_denik.js');
+const { overSpravce, smi } = require('./_prava.js');
 const { posliSmtp, sestavZpravu, jeEmail } = require('./_smtp.js');
 
 const MAX_PDF_BYTES = 3 * 1024 * 1024;
@@ -71,6 +72,15 @@ module.exports = async function handler(req, res) {
   }
   if (!profil || profil.is_active !== true || String(profil.role || '').trim().toLowerCase() !== 'admin') {
     res.status(403).json({ sent: false, reason: 'not_allowed' }); return;
+  }
+  // Práva správců po sekcích (30. 11. 2026): omezený správce smí odesílat jen s „Faktury — upravuje".
+  // Bez migrace práv je každý správce plný. Když práva nejdou ověřit, neodesílá se.
+  {
+    const serviceKeyPrava = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    if (serviceKeyPrava) {
+      const kdoPrava = await overSpravce(req, serviceKeyPrava);
+      if (!kdoPrava.ok || !smi(kdoPrava, 'faktury-archiv', 'u')) { res.status(403).json({ sent: false, reason: 'not_allowed' }); return; }
+    }
   }
   if (rateLimited('odeslat-faktu-u:' + caller.id, 500)) { res.status(429).json({ sent: false, reason: 'rate_limited' }); return; }
 
