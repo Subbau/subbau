@@ -76,11 +76,14 @@ module.exports = async function handler(req, res) {
   // jeho faktory v Auth. Jen jinému správci, ne sobě.
   if (akce === 'mfa-reset') {
     const userId = String(body.userId ?? '').trim();
-    if (!jeUuid(userId) || userId === kdo.id) { res.status(400).json({ ok: false, error: 'missing_user_id' }); return; }
+    if (!jeUuid(userId) || userId.toLowerCase() === String(kdo.id).toLowerCase()) { res.status(400).json({ ok: false, error: 'missing_user_id' }); return; }
     try {
       const r = await fetch(`${P.SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=role`, { headers: hl, signal: AbortSignal.timeout(8000) });
       const radky = r.ok ? await r.json() : null;
-      if (!radky) { res.status(502).json({ ok: false, error: 'target_check_failed' }); return; }
+      if (!radky) {
+        await zapisChybuServeru('admin-novy-spravce', 'Kontrola správce před vynulováním ověření selhala (HTTP ' + r.status + ')', { krok: 'mfa-cil', stav: r.status, ucet: kdo.id });
+        res.status(502).json({ ok: false, error: 'target_check_failed' }); return;
+      }
       if (!radky.length || radky[0].role !== 'admin') { res.status(404).json({ ok: false, error: 'target_not_found' }); return; }
       const f = await fetch(`${P.SUPABASE_URL}/auth/v1/admin/users/${encodeURIComponent(userId)}/factors`, { headers: hl, signal: AbortSignal.timeout(8000) });
       if (!f.ok) {
@@ -110,7 +113,7 @@ module.exports = async function handler(req, res) {
 
   if (akce === 'heslo') {
     const userId = String(body.userId ?? '').trim();
-    if (!jeUuid(userId) || userId === kdo.id) { res.status(400).json({ ok: false, error: 'missing_user_id' }); return; }
+    if (!jeUuid(userId) || userId.toLowerCase() === String(kdo.id).toLowerCase()) { res.status(400).json({ ok: false, error: 'missing_user_id' }); return; }
     try {
       const r = await fetch(`${P.SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=role,prava_spravce`, { headers: hl, signal: AbortSignal.timeout(8000) });
       const radky = r.ok ? await r.json() : null;

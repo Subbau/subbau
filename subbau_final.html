@@ -7863,6 +7863,11 @@ async function _dotazSObnovenymPrihlasenim(vstup, nastaveni) {
 function _sbFetch(vstup, nastaveni) {
   let url = ''
   try { url = String((vstup && vstup.url) || vstup) } catch (e) {}
+  // Dvoufázové ověření správce: dokud neproběhlo, nejde ven žádný dotaz na data ani soubory
+  // (tichá obnova, nástěnka, návrat do záložky…). Deník chyb ano.
+  if (window._mfaCeka && /\/(rest|storage)\/v1\//.test(url) && !/\/rest\/v1\/chyby_appky/.test(url)) {
+    return Promise.resolve(new Response(JSON.stringify({ code: '42501', message: 'Nejdřív dvoufázové ověření', details: null, hint: 'mfa' }), { status: 403, headers: { 'Content-Type': 'application/json' } }))
+  }
   // Práva správců po sekcích (30. 11. 2026): zápis, na který omezený správce nemá
   // „upravuje", se zastaví tady — jako odmítnutí databází (403, kód 42501), takže ho
   // každé místo v appce zpracuje jako dosavadní „zápis nepovolen".
@@ -8912,7 +8917,8 @@ async function _initAppInner(user) {
   if (role === 'admin') {
     // Dvoufázové ověření správce (30. 11. 2026): správa se otevře až po kódu z aplikace
     // v telefonu (jednou týdně na zařízení). Do té doby se nic ze správy nenačítá.
-    if (await mfaBrana(profile)) showAdmin(profile)
+    const ucetBrany = user.id
+    if (await mfaBrana(profile) && currentUser && currentUser.id === ucetBrany) showAdmin(profile)
   } else if (role === 'osvec' || role === 'partak') {
     showOsvec(profile)
     // Pravidlo „jen s polohou" dopředu, ať na něj příchod nečeká.
@@ -8930,35 +8936,35 @@ async function _initAppInner(user) {
 // Majitel: „u každého správce chci dvoufázové ověření jednou za týden"; vybral aplikaci
 // v telefonu (Google / Microsoft Authenticator) a vynulování plným správcem při ztrátě
 // telefonu. Supabase Auth to umí sám (TOTP): správce si jednou naskenuje QR kód a pak
-// opisuje šestimístný kód. Platnost: 7 dní na zařízení — v tomhle prohlížeči se pamatuje,
-// kdy a kterým telefonem se správce naposled ověřil (mfa_ok_<účet> = { f: faktor, t: čas }).
-// Nové zařízení nebo nový telefon (vynulováno) = ověřit hned. Týká se jen správců.
-// V ukázce (prázdné SUPABASE_URL) se neověřuje.
+// opisuje šestimístný kód. Platnost: 7 dní od ověření — čas ověření nese sama relace
+// (podepsaná serverem: aal2 + čas kódu v amr), takže se nedá podvrhnout v prohlížeči
+// (kontrola Codexem 30. 11.: dřívější zapamatování v localStorage šlo podvrhnout).
+// Kdo se přihlásí znovu heslem (nové zařízení, po odhlášení), zadá kód hned; kdo zůstává
+// přihlášený, jednou týdně. Otevřená správa se po týdnu sama zamkne (hlídač níž).
+// Dokud ověření neproběhne, _sbFetch nepustí žádný dotaz na data (window._mfaCeka).
+// Týká se jen správců. V ukázce (prázdné SUPABASE_URL) se neověřuje.
 const MFA_PLATNOST_MS = 7 * 24 * 3600 * 1000
-function _mfaKlic(uid) { return 'mfa_ok_' + uid }
-function _mfaZapamatuj(uid, faktor) { try { lsSet(_mfaKlic(uid), JSON.stringify({ f: faktor, t: Date.now() })) } catch (e) { console.warn('[ověření]', e && e.message) } }
+// Kdy se tahle relace naposled ověřila kódem (ms), nebo 0. Bere se z relace podepsané serverem.
+async function mfaOverenoKdy() {
+  const { data: aal, error } = await sb.auth.mfa.getAuthenticatorAssuranceLevel()
+  if (error) throw error
+  if (!aal || aal.currentLevel !== 'aal2') return 0
+  return ((aal.currentAuthenticationMethods || []).filter(m => m.method === 'totp').map(m => Number(m.timestamp) * 1000).sort((a, b) => b - a)[0]) || 0
+}
 // true = smí rovnou do správy; false = ukázala se obrazovka ověření (ta po úspěchu otevře správu sama).
 async function mfaBrana(profile) {
   if (!SUPABASE_URL) return true
   const uid = currentUser && currentUser.id
   if (!uid) return false
+  window._mfaCeka = true          // do ověření žádná data (viz _sbFetch)
   try {
     const { data: f, error } = await sb.auth.mfa.listFactors()
     if (error) throw error
     const overene = ((f && f.all) || []).filter(x => x.factor_type === 'totp' && x.status === 'verified')
     if (!overene.length) { mfaUkaz('nastavit', profile); return false }
     const faktor = overene[0]
-    const ted = Date.now()
-    // Už ověřený v téhle relaci (méně než před týdnem)?
-    try {
-      const { data: aal } = await sb.auth.mfa.getAuthenticatorAssuranceLevel()
-      const totp = ((aal && aal.currentAuthenticationMethods) || []).filter(m => m.method === 'totp').map(m => Number(m.timestamp) * 1000).sort((a, b) => b - a)[0]
-      if (aal && aal.currentLevel === 'aal2' && totp && ted - totp < MFA_PLATNOST_MS) { _mfaZapamatuj(uid, faktor.id); return true }
-    } catch (e) { console.warn('[ověření] úroveň přihlášení:', e && e.message) }
-    // Na tomhle zařízení ověřený tímhle telefonem před méně než týdnem?
-    let ulozeno = null
-    try { ulozeno = JSON.parse(lsGet(_mfaKlic(uid)) || 'null') } catch (e) { ulozeno = null }
-    if (ulozeno && overene.some(x => x.id === ulozeno.f) && ted - Number(ulozeno.t) < MFA_PLATNOST_MS && Number(ulozeno.t) <= ted) return true
+    const kdy = await mfaOverenoKdy()
+    if (kdy && Date.now() - kdy < MFA_PLATNOST_MS) { window._mfaCeka = false; mfaHlidej(); return true }
     mfaUkaz('overit', profile, faktor.id)
     return false
   } catch (e) {
@@ -9017,7 +9023,8 @@ async function mfaPriprav(ov) {
   const qr = ov.querySelector('#mfa-qr')
   try {
     const { data: f } = await sb.auth.mfa.listFactors()
-    for (const x of ((f && f.all) || []).filter(x => x.factor_type === 'totp' && x.status !== 'verified')) {
+    // Jen neověřené starší 10 minut — mladší může zrovna ukazovat jiná záložka (Codex 30. 11.).
+    for (const x of ((f && f.all) || []).filter(x => x.factor_type === 'totp' && x.status !== 'verified' && Date.now() - Date.parse(x.created_at || 0) > 10 * 60000)) {
       try { await sb.auth.mfa.unenroll({ factorId: x.id }) } catch (e) { console.warn('[ověření] úklid:', e && e.message) }
     }
     const { data, error } = await sb.auth.mfa.enroll({ factorType: 'totp', issuer: 'Moje Stavba', friendlyName: 'Moje Stavba ' + new Date().toISOString().slice(0, 16) })
@@ -9055,13 +9062,29 @@ async function mfaOvereni() {
       return
     }
     if (!currentUser || currentUser.id !== uid) { ov.remove(); return }
-    _mfaZapamatuj(uid, ov._faktor)
+    window._mfaCeka = false
     const profile = ov._profile || currentProfile
     ov.remove()
+    mfaHlidej()
     try { denikChybZapis('mfa|ok', 'Dvoufázové ověření správce prošlo', null, { trida: 'udalost' }) } catch (x) { console.warn('[deník chyb]', x) }
     showAdmin(profile)
   } catch (e) { rekni('Ověření se nepovedlo: ' + ((e && e.message) || e)) }
   finally { _mfaBezi = false; if (tl.isConnected) { tl.disabled = false; tl.textContent = 'Ověřit a pokračovat' } }
+}
+// Otevřená správa po týdnu od ověření: zamknout (přenačtení → brána chce kód). Kontroluje se
+// každých 5 minut a při návratu do záložky.
+let _mfaHlidacInt = null
+function mfaHlidej() {
+  if (_mfaHlidacInt || !SUPABASE_URL) return
+  const kontrola = async () => {
+    try {
+      if (window._mfaCeka || document.visibilityState !== 'visible' || !currentUser || !currentProfile || currentProfile.role !== 'admin') return
+      const kdy = await mfaOverenoKdy()
+      if (!kdy || Date.now() - kdy >= MFA_PLATNOST_MS) { window._mfaCeka = true; location.reload() }
+    } catch (e) { console.warn('[ověření] hlídač:', e && e.message) }
+  }
+  _mfaHlidacInt = setInterval(kontrola, 5 * 60000)
+  document.addEventListener('visibilitychange', kontrola)
 }
 function mfaOdhlasit() { const ov = document.getElementById('mfa-brana'); if (ov) ov.remove(); try { doLogout() } catch (e) { location.reload() } }
 
@@ -9173,6 +9196,7 @@ function showLogin(duvod) {
   { const so = document.getElementById('souhlas-overlay'); if (so) so.remove() }
   // Okna správce (heslo, práva správců) taky — i s tím, co v nich bylo napsané (30. 11. 2026).
   for (const idOkna of ['heslo-spravce-okno', 'spravce-okno', 'mfa-brana']) { const o = document.getElementById(idOkna); if (o) o.remove() }
+  window._mfaCeka = false
   try { _hesloSpravceUklada = false } catch (e) { /* proměnná ještě není (showLogin před dočtením skriptu) */ }
   if (window.skryjBoot) window.skryjBoot()   // úvodní obrazovka pryč — víme, co ukázat
   document.getElementById('login').style.display = 'flex'
