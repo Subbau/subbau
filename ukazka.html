@@ -9953,7 +9953,9 @@ function mfaUkaz(rezim, profile, faktorId, chybaPredtim) {
   const stare = document.getElementById('mfa-brana'); if (stare) stare.remove()
   const ov = document.createElement('div')
   ov.id = 'mfa-brana'
-  ov.style.cssText = 'position:fixed;inset:0;z-index:10070;background:#1A1714;display:flex;align-items:flex-start;justify-content:center;overflow:auto;padding:28px 16px'
+  // Telefon (30. 11. 2026, snímek z iPhonu): obrazovka přes celou výšku i pod lištami (lvh), obsah
+  // pod hodinami a výřezem (safe-area), menší okraje, rolování jen uvnitř.
+  ov.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;height:100vh;height:100lvh;z-index:10070;background:#1A1714;display:flex;align-items:flex-start;justify-content:center;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;box-sizing:border-box;padding:calc(env(safe-area-inset-top, 0px) + 16px) 12px calc(env(safe-area-inset-bottom, 0px) + 24px)'
   const kodPole = '<input id="mfa-kod" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="123456" style="width:100%;box-sizing:border-box;padding:14px;border:1.5px solid var(--brd);border-radius:10px;font-size:26px;letter-spacing:8px;text-align:center;font-family:inherit">'
   const tlacitka = `<div id="mfa-chyba" style="display:none;margin-top:12px;background:#f7e9e5;color:#9c3b22;border-radius:9px;padding:10px 12px;font-weight:700;font-size:13px"></div>
     <button type="button" id="mfa-ok" onclick="mfaOvereni()" style="width:100%;margin-top:14px;padding:14px;border:none;border-radius:11px;background:#9c3b22;color:#fff;font-size:16px;font-weight:800;font-family:inherit;cursor:pointer">Ověřit a pokračovat</button>
@@ -9977,11 +9979,13 @@ function mfaUkaz(rezim, profile, faktorId, chybaPredtim) {
         <li>V aplikaci dejte <b>Přidat</b> (＋) → <b>Naskenovat QR kód</b> a namiřte telefon na kód níž.</li>
         <li>Opište šestimístné číslo, které se v aplikaci objeví u řádku <b>Moje Stavba</b>.</li>
       </ol>
-      <div id="mfa-qr" style="display:flex;justify-content:center;align-items:center;min-height:200px;background:#fff;border:1px solid var(--brd);border-radius:12px;margin-bottom:8px;color:#8a7f72;font-size:13px">Připravuji QR kód…</div>
-      <details style="font-size:12.5px;color:#6b6157;margin-bottom:12px"><summary style="cursor:pointer">Nejde naskenovat? Opište klíč ručně</summary><div id="mfa-tajne" style="margin-top:6px;font-family:monospace;font-size:14px;word-break:break-all;background:#f4efe6;padding:8px;border-radius:8px"></div></details>
+      <a id="mfa-do-aplikace" href="#" style="display:none;text-align:center;text-decoration:none;padding:13px;border-radius:11px;background:#211D1A;color:#fff;font-size:15px;font-weight:800;margin-bottom:6px">📲 Přidat do aplikace v tomhle telefonu</a>
+      <p id="mfa-do-aplikace-pozn" style="display:none;font-size:12.5px;color:#8a7f72;margin:0 0 12px;text-align:center">Aplikaci pro ověření máte v tomhle telefonu? Klepněte — otevře se sama, pak se sem vraťte a opište číslo. QR kód níž je pro naskenování z jiného telefonu.</p>
+      <div id="mfa-qr" style="display:flex;justify-content:center;align-items:center;min-height:180px;background:#fff;border:1px solid var(--brd);border-radius:12px;margin-bottom:8px;color:#8a7f72;font-size:13px">Připravuji QR kód…</div>
+      <details style="font-size:12.5px;color:#6b6157;margin-bottom:12px"><summary style="cursor:pointer">Nejde naskenovat? Opište klíč ručně</summary><div id="mfa-tajne" style="margin-top:6px;font-family:monospace;font-size:14px;word-break:break-all;background:#f4efe6;padding:8px;border-radius:8px;user-select:all;-webkit-user-select:all"></div><button type="button" onclick="mfaZkopirujKlic()" style="margin-top:6px;padding:7px 12px;border:1px solid var(--brd);border-radius:8px;background:#fff;font-family:inherit;font-size:12.5px;cursor:pointer">Zkopírovat klíč</button></details>
       ${kodPole}${tlacitka}`
   }
-  ov.innerHTML = `<div style="background:#fff;border-radius:16px;max-width:420px;width:100%;padding:24px;box-shadow:0 12px 40px rgba(0,0,0,.35)">${obsah}</div>`
+  ov.innerHTML = `<div style="background:#fff;border-radius:16px;max-width:420px;width:100%;box-sizing:border-box;padding:clamp(16px,5vw,24px);box-shadow:0 12px 40px rgba(0,0,0,.35);margin:auto 0">${obsah}</div>`
   ov._profile = profile
   ov._faktor = faktorId || null
   document.body.appendChild(ov)
@@ -10007,13 +10011,24 @@ async function mfaPriprav(ov) {
     if (!ov.isConnected) return
     ov._faktor = data.id
     const src = String((data.totp && data.totp.qr_code) || '')
-    qr.innerHTML = /^data:image\//.test(src) ? `<img src="${escAttr(src)}" alt="QR kód" style="width:200px;height:200px">` : 'QR kód se nepodařilo ukázat — opište klíč ručně'
+    qr.innerHTML = /^data:image\//.test(src) ? `<img src="${escAttr(src)}" alt="QR kód" style="width:min(200px,58vw);height:auto;aspect-ratio:1;display:block;margin:10px auto">` : 'QR kód se nepodařilo ukázat — opište klíč ručně'
+    // Na telefonu jde aplikaci pro ověření otevřít rovnou (otpauth://) — sám sebe telefon nenaskenuje.
+    const uri = String((data.totp && data.totp.uri) || '')
+    const doAplikace = ov.querySelector('#mfa-do-aplikace'), pozn = ov.querySelector('#mfa-do-aplikace-pozn')
+    if (doAplikace && /^otpauth:\/\/totp\//i.test(uri) && typeof isMobile === 'function' && isMobile()) {
+      doAplikace.href = uri; doAplikace.style.display = 'block'; if (pozn) pozn.style.display = 'block'
+    }
     const tajne = ov.querySelector('#mfa-tajne'); if (tajne) tajne.textContent = String((data.totp && data.totp.secret) || '')
   } catch (e) {
     const kod = String((e && e.code) || '')
     qr.textContent = /not_enabled/.test(kod) ? 'Dvoufázové ověření není v Supabase zapnuté — dejte vědět majiteli.' : 'QR kód se nepodařilo připravit: ' + ((e && e.message) || kod || 'chyba') + '. Zkuste stránku obnovit.'
     try { denikChybZapis('mfa|nastaveni', 'Nastavení dvoufázového ověření se nepovedlo (' + (kod || (e && e.status) || 'chyba') + ')', { kod: kod || undefined, stav: (e && e.status) || undefined }) } catch (x) { console.warn('[deník chyb]', x) }
   }
+}
+function mfaZkopirujKlic() {
+  const t = (document.getElementById('mfa-tajne') || {}).textContent || ''
+  if (!t) return
+  try { navigator.clipboard.writeText(t).then(() => showToast('✅ Klíč zkopírován'), () => showToast('Označte klíč a zkopírujte ho ručně')) } catch (e) { showToast('Označte klíč a zkopírujte ho ručně') }
 }
 let _mfaBezi = false
 async function mfaOvereni() {
