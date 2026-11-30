@@ -10001,13 +10001,18 @@ function mfaUkaz(rezim, profile, faktorId, chybaPredtim) {
 // Nový telefon: staré nedokončené nastavení pryč, nový QR kód.
 async function mfaPriprav(ov) {
   const qr = ov.querySelector('#mfa-qr')
+  const uid = currentUser && currentUser.id
   try {
     const { data: f } = await sb.auth.mfa.listFactors()
     // Jen neověřené starší 24 hodin. 30. 11. majitel nastavoval na telefonu, mezitím instaloval
     // aplikaci (přes 10 minut) a jiná otevřená správa jeho QR kód smazala → „Factor not found".
-    for (const x of ((f && f.all) || []).filter(x => x.factor_type === 'totp' && x.status !== 'verified' && Date.now() - Date.parse(x.created_at || 0) > 24 * 3600000)) {
+    // Navíc nejvýš 3 nejnovější neověřené — jinak by opakované otevírání vyčerpalo limit
+    // Supabase (10 na účet) a další QR kód by nevznikl (Codex 30. 11.).
+    const neoverene = ((f && f.all) || []).filter(x => x.factor_type === 'totp' && x.status !== 'verified').sort((a, b) => Date.parse(b.created_at || 0) - Date.parse(a.created_at || 0))
+    for (const x of neoverene.filter((x, i) => i >= 3 || Date.now() - Date.parse(x.created_at || 0) > 24 * 3600000)) {
       try { await sb.auth.mfa.unenroll({ factorId: x.id }) } catch (e) { console.warn('[ověření] úklid:', e && e.message) }
     }
+    if (!ov.isConnected || !currentUser || currentUser.id !== uid) return      // mezitím odhlášen / jiný účet
     const { data, error } = await sb.auth.mfa.enroll({ factorType: 'totp', issuer: 'Moje Stavba', friendlyName: 'Moje Stavba ' + new Date().toISOString().slice(0, 16) })
     if (error) throw error
     if (!ov.isConnected) return
@@ -10051,9 +10056,13 @@ async function mfaOvereni() {
       // Nastavení (QR kód) mezitím zaniklo → hned nový klíč a říct, co s ním.
       if (/not.?found/i.test(k + ' ' + (error.message || '')) && ov.querySelector('#mfa-qr')) {
         rekni('Tenhle QR kód / klíč už neplatí — připravil jsem nový. V aplikaci smažte starý řádek Moje Stavba a přidejte tenhle nový klíč, pak opište číslo.')
-        try { const t = ov.querySelector('#mfa-tajne'); if (t) t.textContent = ''; ov.querySelector('#mfa-qr').textContent = 'Připravuji nový QR kód…' } catch (x) { console.warn('[ověření]', x) }
+        try {
+          const t = ov.querySelector('#mfa-tajne'); if (t) t.textContent = ''; ov.querySelector('#mfa-qr').textContent = 'Připravuji nový QR kód…'
+          const a = ov.querySelector('#mfa-do-aplikace'), poz = ov.querySelector('#mfa-do-aplikace-pozn')
+          if (a) { a.style.display = 'none'; a.setAttribute('href', '#') } if (poz) poz.style.display = 'none'      // starý odkaz už neplatí
+        } catch (x) { console.warn('[ověření]', x) }
         ov._faktor = null; pole.value = ''
-        mfaPriprav(ov)
+        if (ov.isConnected && currentUser && currentUser.id === uid) mfaPriprav(ov)
         try { denikChybZapis('mfa|propadle', 'Nastavení ověření zaniklo před zadáním kódu — nový klíč', { kod: k || undefined }) } catch (x) { console.warn('[deník chyb]', x) }
         return
       }
