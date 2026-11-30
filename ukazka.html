@@ -18533,9 +18533,56 @@ function _fotkaBezR(u) { return String(u).replace(/[?&]r=[^&#]*/, m => m[0] === 
 function _fotkaSR(u) { u = _fotkaBezR(u); return u + (u.includes('?') ? '&' : '?') + 'r=' + Date.now().toString(36) }
 function _fotkaInicialy(img) {
   delete img.dataset.cekam
+  img.dataset.vzdano = '1'      // fotka to vzdala — po návratu spojení ji vrátí _fotkaOzivVzdane
   img.style.display = 'none'
   if (img.previousElementSibling) img.previousElementSibling.style.display = 'flex'
 }
+// PO VÝPADKU SPOJENÍ SE VZDANÉ FOTKY VRÁTÍ SAMY (30. 11. 2026, majitel potřetí za čtyři
+// dny: „fotky se zase nezobrazují… bylo to zpomalené a pak se to rozběhlo"). Deník:
+// správce po probuzení počítače 61 s bez spojení, 70 nepovedených dotazů. Fotka se při
+// chybě zkusí ještě dvakrát (do 7 s) a pak to vzdá — a vzdaná už se sama nezkusila, dokud
+// se seznam nepřekreslil (seznamy se bez změny dat nepřekreslují). Teď hlídač každých
+// 20 s zkusí JEDNU vzdanou fotku naslepo mimo stránku (sonda); když se načte, spojení
+// k úložišti je zpátky a všechny vzdané se načtou znovu. Fotka, která opravdu chybí
+// (smazaná), se takhle vrací nejvýš třikrát — pak zůstanou iniciály.
+let _fotkaOzivKdy = 0, _fotkaSondaOd = 0, _fotkaSondaPoradi = 0
+function _fotkaOzivVzdane(hned) {
+  try {
+    if (document.visibilityState !== 'visible' || navigator.onLine === false) return
+    const ted = Date.now()
+    if (_fotkaSondaOd && ted - _fotkaSondaOd < 15000) return          // sonda ještě běží
+    if (!hned && ted - _fotkaOzivKdy < 20000) return
+    const vzdane = [...document.querySelectorAll('img[data-vzdano]')].filter(i => i.isConnected && (i.dataset.zdroj || i.dataset.p) && Number(i.dataset.oziv || 0) < 3
+      && (Number(i.dataset.sonda || 0) < 3 || ted - Number(i.dataset.sondaKdy || 0) > 5 * 60000))
+    if (!vzdane.length) return
+    _fotkaOzivKdy = ted; _fotkaSondaOd = ted
+    const vzor = vzdane[_fotkaSondaPoradi++ % vzdane.length]          // pokaždé jiná — jedna smazaná fotka nesmí zdržet ostatní
+    const sonda = new Image()
+    // Sonda se nenačetla: buď spojení ještě není, nebo tahle fotka v úložišti není —
+    // po třech nezdarech si dá 5 minut pauzu (delší výpadek nesmí fotky odepsat navždy,
+    // smazaná fotka se zase nesmí zkoušet pořád).
+    sonda.onerror = () => {
+      _fotkaSondaOd = 0
+      const uz = Date.now() - Number(vzor.dataset.sondaKdy || 0) > 5 * 60000 ? 0 : Number(vzor.dataset.sonda || 0)
+      vzor.dataset.sonda = String(uz + 1); vzor.dataset.sondaKdy = String(Date.now())
+    }
+    sonda.onload = () => {
+      _fotkaSondaOd = 0
+      _fotkaVzdano.clear()
+      for (const img of document.querySelectorAll('img[data-vzdano]')) {
+        const zdroj = img.dataset.zdroj || img.dataset.p
+        if (!img.isConnected || !zdroj || Number(img.dataset.oziv || 0) >= 3) continue
+        img.dataset.oziv = String(Number(img.dataset.oziv || 0) + 1)
+        for (const k of ['vzdano', 'k', 'h', 'n', 'cekam', 'od', 'odSrc']) delete img.dataset[k]
+        img.onload = () => { delete img.dataset.cekam; if (img.previousElementSibling) img.previousElementSibling.style.display = 'none'; _fotkaPamatuj(img) }
+        img.style.display = ''
+        img.src = _fotkaSR(zdroj)
+      }
+    }
+    sonda.src = _fotkaSR(vzor.dataset.zdroj || vzor.dataset.p)
+  } catch (e) { console.warn('[fotky] návrat po výpadku:', e && e.message) }
+}
+window.addEventListener('online', () => setTimeout(() => _fotkaOzivVzdane(true), 1500))
 function _fotkaPamatuj(img) {
   const z = img.dataset.zdroj
   if (z && img.naturalWidth > 0 && img.getAttribute('src') !== z) { _fotkaNahrada.set(z, img.getAttribute('src')); _fotkaVzdano.delete(z) }
@@ -18614,6 +18661,7 @@ function fotkaChyba(img) {
 // jde se skupinou. Skupina z jednoho obrázku = přesně jako dřív.
 function _fotkaHlidac() {
   if (document.visibilityState !== 'visible') return
+  _fotkaOzivVzdane()
   const ted = Date.now()
   const skupiny = new Map()   // src → obrázky, které ho právě načítají
   for (const img of document.querySelectorAll('img[onerror="fotkaChyba(this)"]')) {
