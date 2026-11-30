@@ -8847,7 +8847,9 @@ async function _initAppInner(user) {
     return
   }
 
-  loadAnnouncement()
+  // Správce: lišta oznámení až po dvoufázovém ověření (showAdmin ji načte sám) — audit 30. 11.
+  if (String(profile.role || '').trim().toLowerCase() === 'admin' && SUPABASE_URL) window._mfaCeka = true
+  else loadAnnouncement()
   initAppDone = true  // profil načten, dál už nic neblokuje → zruš nouzový timeout
   clearAuthTimeout()
   odesliDenikOdhlaseni()
@@ -8918,7 +8920,7 @@ async function _initAppInner(user) {
     // Dvoufázové ověření správce (30. 11. 2026): správa se otevře až po kódu z aplikace
     // v telefonu (jednou týdně na zařízení). Do té doby se nic ze správy nenačítá.
     const ucetBrany = user.id
-    if (await mfaBrana(profile) && currentUser && currentUser.id === ucetBrany) showAdmin(profile)
+    if (await mfaBrana(profile) && currentUser && currentUser.id === ucetBrany) { showAdmin(profile); loadAnnouncement() }
   } else if (role === 'osvec' || role === 'partak') {
     showOsvec(profile)
     // Pravidlo „jen s polohou" dopředu, ať na něj příchod nečeká.
@@ -9081,6 +9083,7 @@ async function mfaOvereni() {
     mfaHlidej()
     try { denikChybZapis('mfa|ok', 'Dvoufázové ověření správce prošlo', null, { trida: 'udalost' }) } catch (x) { console.warn('[deník chyb]', x) }
     showAdmin(profile)
+    loadAnnouncement()
   } catch (e) { rekni('Ověření se nepovedlo: ' + ((e && e.message) || e)) }
   finally { _mfaBezi = false; if (tl.isConnected) { tl.disabled = false; tl.textContent = 'Ověřit a pokračovat' } }
 }
@@ -9632,6 +9635,7 @@ function showAdmin(profile) {
   // se případně opraví na číslo bez shody s jiným správcem.
   ukazKodSpravce(profile)
   nactiKodySpravcu()
+  pravaHlidej()
   // Práva správců: nabídka a nástěnka podle toho, co smí vidět. Kdo nástěnku nevidí,
   // začíná v první povolené sekci (a nástěnka se pro něj ani nenačítá).
   pravaNaObrazovku()
@@ -11451,7 +11455,7 @@ async function spravceUloz() {
         body: JSON.stringify({ akce: 'zalozit', jmeno, email, heslo, prava, plny: prava === null }) })
       const j = await resp.json().catch(() => ({}))
       if (!resp.ok || !j.ok) {
-        const proc = { email_exists: 'Účet s tímhle e-mailem už existuje.', chybi_migrace: 'V databázi ještě neproběhl skript práv správců.', jen_plny_spravce: 'Správce smí založit jen plný správce.',
+        const proc = { mfa_required: 'Nejdřív se ověřte kódem z aplikace (obnovte stránku).', email_exists: 'Účet s tímhle e-mailem už existuje.', chybi_migrace: 'V databázi ještě neproběhl skript práv správců.', jen_plny_spravce: 'Správce smí založit jen plný správce.',
           password_too_short: 'Heslo musí mít aspoň 8 znaků.', invalid_email: 'E-mail není platný.', rate_limited: 'Moc pokusů — zkuste to za chvíli.', server_not_configured: 'Server nemá nastavený klíč.' }
         rekni('Správce se nezaložil: ' + (proc[j.error] || j.error || ('HTTP ' + resp.status))); return
       }
@@ -36643,6 +36647,25 @@ function pravaZakazZapisu(url, metoda, telo) {
     if (s === '*') return ''
     return s && smiUpravitNekterou(s) ? '' : NE
   } catch (e) { console.warn('[práva správce] zápis:', e && e.message); return 'Změnu se nepodařilo ověřit proti vašim právům.' }
+}
+// Změna práv a vypnutý přístup v otevřené správě (audit 30. 11.: heartbeat běží jen u
+// pracovníků). Každé 2 minuty a při návratu do záložky se přečte vlastní profil.
+let _pravaHlidacInt = null
+function pravaHlidej() {
+  if (_pravaHlidacInt || !SUPABASE_URL) return
+  const kontrola = async () => {
+    try {
+      if (window._mfaCeka || document.visibilityState !== 'visible' || !currentUser || !currentProfile || currentProfile.role !== 'admin' || !('prava_spravce' in currentProfile)) return
+      const uid = currentUser.id
+      const { data, error } = await sb.from('profiles').select('is_active, prava_spravce').eq('id', uid).maybeSingle()
+      if (error || !data || !currentUser || currentUser.id !== uid) return
+      if (data.is_active === false && data.prava_spravce) { location.reload(); return }
+      const stejne = x => (x && typeof x === 'object') ? JSON.stringify(Object.keys(x).sort().map(k => [k, x[k]])) : 'null'
+      if (stejne(data.prava_spravce) !== stejne(currentProfile.prava_spravce)) { currentProfile.prava_spravce = data.prava_spravce || null; pravaNaObrazovku() }
+    } catch (e) { console.warn('[práva správce] hlídač:', e && e.message) }
+  }
+  _pravaHlidacInt = setInterval(kontrola, 2 * 60000)
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') kontrola() })
 }
 let _pravaHlaskaKdy = 0
 function pravaOhlasZakaz(veta) { if (Date.now() - _pravaHlaskaKdy > 3000) { _pravaHlaskaKdy = Date.now(); try { showToast('🔒 ' + veta) } catch (e) { console.warn('[práva správce]', veta) } } }

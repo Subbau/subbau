@@ -234,7 +234,8 @@ module.exports = async function handler(req, res) {
       // Jen stav a kód (např. email_exists) — tělo může nést e-mail.
       await zapisChybuServeru('admin-update-worker', 'Supabase změnu přihlášení odmítl (HTTP ' + updateResp.status + ')',
         { krok: 'zmena', stav: updateResp.status, kod: kodZTela(detail) || undefined, ucet: callerId });
-      res.status(502).json({ ok: false, error: 'auth_update_failed', detail: detail.slice(0, 300) });
+      // Jen kód chyby (např. email_exists), ne surový text — může nést e-mail (audit 30. 11.).
+      res.status(502).json({ ok: false, error: 'auth_update_failed', kod: kodZTela(detail) || undefined });
       return;
     }
   } catch (e) {

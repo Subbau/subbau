@@ -90,9 +90,14 @@ module.exports = async function handler(req, res) {
         await zapisChybuServeru('admin-novy-spravce', 'Seznam ověření správce se nenačetl (HTTP ' + f.status + ')', { krok: 'mfa-seznam', stav: f.status, ucet: kdo.id });
         res.status(502).json({ ok: false, error: 'factors_failed' }); return;
       }
-      const faktory = await f.json().catch(() => []);
+      const faktory = await f.json().catch(() => null);
+      // Nečitelná odpověď není „žádné ověření" — správce by zůstal zamčený a appka hlásila úspěch.
+      if (!Array.isArray(faktory)) {
+        await zapisChybuServeru('admin-novy-spravce', 'Seznam ověření správce má nečekaný tvar', { krok: 'mfa-seznam', ucet: kdo.id });
+        res.status(502).json({ ok: false, error: 'factors_failed' }); return;
+      }
       let smazano = 0;
-      for (const x of (Array.isArray(faktory) ? faktory : [])) {
+      for (const x of faktory) {
         if (!x || !jeUuid(x.id)) continue;
         const d = await fetch(`${P.SUPABASE_URL}/auth/v1/admin/users/${encodeURIComponent(userId)}/factors/${encodeURIComponent(x.id)}`, { method: 'DELETE', headers: hl, signal: AbortSignal.timeout(8000) });
         if (!d.ok) {

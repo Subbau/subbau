@@ -77,10 +77,10 @@ module.exports = async function handler(req, res) {
   // Bez migrace práv je každý správce plný. Když práva nejdou ověřit, neodesílá se.
   {
     const serviceKeyPrava = process.env.SUPABASE_SERVICE_ROLE_KEY;
-    if (serviceKeyPrava) {
-      const kdoPrava = await overSpravce(req, serviceKeyPrava);
-      if (!kdoPrava.ok || !smi(kdoPrava, 'faktury-archiv', 'u')) { res.status(403).json({ sent: false, reason: 'not_allowed' }); return; }
-    }
+    // Bez serverového klíče práva ověřit nejde → neodesílat (dřív se kontrola přeskočila; audit 30. 11.).
+    if (!serviceKeyPrava) { res.status(503).json({ sent: false, reason: 'server_not_configured' }); return; }
+    const kdoPrava = await overSpravce(req, serviceKeyPrava);
+    if (!kdoPrava.ok || !smi(kdoPrava, 'faktury-archiv', 'u')) { res.status(403).json({ sent: false, reason: kdoPrava.chyba === 'mfa_required' ? 'mfa_required' : 'not_allowed' }); return; }
   }
   if (rateLimited('odeslat-faktu-u:' + caller.id, 500)) { res.status(429).json({ sent: false, reason: 'rate_limited' }); return; }
 

@@ -33,6 +33,20 @@ function smi(spravce, sekce, uroven) {
   return uroven === 'c' ? (mam === 'c' || mam === 'u') : mam === 'u';
 }
 
+// Dvoufázové ověření (30. 11. 2026): relace musí být ověřená kódem z aplikace (aal2) a kód
+// mladší 7 dní — stejně jako brána v appce. Klíč relace už ověřil Supabase (/auth/v1/user
+// níž), tady se jen čte jeho obsah. Čas „teď" = pozdější z hodin serveru a vydání klíče.
+const MFA_PLATNOST_S = 7 * 24 * 3600;
+function mfaOvereno(token) {
+  try {
+    const p = JSON.parse(Buffer.from(String(token).split('.')[1], 'base64url').toString('utf8'));
+    if (p.aal !== 'aal2') return false;
+    const kod = Math.max(0, ...((Array.isArray(p.amr) ? p.amr : []).filter((m) => m && m.method === 'totp').map((m) => Number(m.timestamp) || 0)));
+    const ted = Math.max(Date.now() / 1000, Number(p.iat) || 0);
+    return kod > 0 && kod <= ted + 300 && ted - kod < MFA_PLATNOST_S;
+  } catch (e) { return false; }
+}
+
 async function overSpravce(req, serviceKey) {
   const token = String((req.headers && req.headers.authorization) || '').replace(/^Bearer\s+/i, '').trim();
   if (!token) return { ok: false, stav: 401, chyba: 'missing_token' };
@@ -64,8 +78,10 @@ async function overSpravce(req, serviceKey) {
     const p = radky && radky[0];
     if (!p || p.role !== 'admin' || p.is_active === false) return { ok: false, stav: 403, chyba: 'forbidden', id };
     const prava = bezSloupce ? null : (p.prava_spravce && typeof p.prava_spravce === 'object' ? p.prava_spravce : null);
+    // Bez dvoufázového ověření (relace jen s heslem) správce na serveru nic nesmí.
+    if (!mfaOvereno(token)) return { ok: false, stav: 403, chyba: 'mfa_required', id };
     return { ok: true, id, plny: !prava, prava, bezSloupce };
   } catch (e) { return { ok: false, stav: 502, chyba: 'role_check_failed', vyjimka: (e && e.name) || 'chyba', id }; }
 }
 
-module.exports = { SUPABASE_URL, SUPABASE_ANON_KEY, SEKCE, cistaPrava, smi, overSpravce };
+module.exports = { SUPABASE_URL, SUPABASE_ANON_KEY, SEKCE, cistaPrava, smi, overSpravce, mfaOvereno };
