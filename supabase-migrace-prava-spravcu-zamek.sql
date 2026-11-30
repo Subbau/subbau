@@ -18,7 +18,8 @@
 -- CO TO NEDĚLÁ: nemaže data, nemění stávající pravidla, netýká se tabulek CRM
 -- (leads, agentury, clients, orders…). Dvoufázové ověření v databázi je až 2. část.
 -- Dokud nikdo nemá omezená práva, nezmění se v provozu vůbec nic.
--- Spustit se dá klidně víckrát.
+-- Spustit se dá klidně víckrát. Kdyby později přibyla nová tabulka ze seznamu,
+-- stačí tenhle skript pustit znovu.
 -- Jak spustit: Supabase → SQL Editor → vložit celé → Run.
 -- =====================================================================
 
@@ -232,7 +233,7 @@ begin
       from jsonb_each(to_jsonb(new)) n
       left join jsonb_each(case when tg_op = 'UPDATE' then to_jsonb(old) else '{}'::jsonb end) o using (key)
      where case when tg_op = 'UPDATE' then n.value is distinct from o.value
-                else n.value not in ('null'::jsonb, 'false'::jsonb, '""'::jsonb, '0'::jsonb) end
+                else n.value not in ('null'::jsonb, 'false'::jsonb, '""'::jsonb) end
   loop
     v_sekce := case
       when r.key ~ '^(hourly_rate|provize|commission|sazba|eur_czk_rate)' then array['provize']
