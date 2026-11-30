@@ -11,6 +11,7 @@
 // akce 'zalozit': { jmeno, email, heslo, prava }   prava = null → plný správce,
 //                 jinak { sekce: 'c' | 'u' } (neznámé sekce a hodnoty se zahodí)
 // akce 'heslo':   { userId, heslo }                nové heslo OMEZENÉMU správci
+// akce 'mfa-reset': { userId }                       smaže dvoufázové ověření jinému správci (ztracený telefon)
 //                 (plnému správci heslo takhle změnit nejde — jen on sám)
 // Heslo ani e-mail se nikam nezapisují (deník dostane jen krok a kód chyby).
 // Vyžaduje supabase-migrace-prava-spravcu.sql; bez ní vrací chybi_migrace.
@@ -71,6 +72,39 @@ module.exports = async function handler(req, res) {
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   const akce = String(body.akce ?? 'zalozit');
   const hl = { apikey: serviceKey, Authorization: `Bearer ${serviceKey}`, 'Content-Type': 'application/json' };
+  // Vynulování dvoufázového ověření (správce přišel o telefon, 30. 11. 2026): smaže všechny
+  // jeho faktory v Auth. Jen jinému správci, ne sobě.
+  if (akce === 'mfa-reset') {
+    const userId = String(body.userId ?? '').trim();
+    if (!jeUuid(userId) || userId === kdo.id) { res.status(400).json({ ok: false, error: 'missing_user_id' }); return; }
+    try {
+      const r = await fetch(`${P.SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=role`, { headers: hl, signal: AbortSignal.timeout(8000) });
+      const radky = r.ok ? await r.json() : null;
+      if (!radky) { res.status(502).json({ ok: false, error: 'target_check_failed' }); return; }
+      if (!radky.length || radky[0].role !== 'admin') { res.status(404).json({ ok: false, error: 'target_not_found' }); return; }
+      const f = await fetch(`${P.SUPABASE_URL}/auth/v1/admin/users/${encodeURIComponent(userId)}/factors`, { headers: hl, signal: AbortSignal.timeout(8000) });
+      if (!f.ok) {
+        await zapisChybuServeru('admin-novy-spravce', 'Seznam ověření správce se nenačetl (HTTP ' + f.status + ')', { krok: 'mfa-seznam', stav: f.status, ucet: kdo.id });
+        res.status(502).json({ ok: false, error: 'factors_failed' }); return;
+      }
+      const faktory = await f.json().catch(() => []);
+      let smazano = 0;
+      for (const x of (Array.isArray(faktory) ? faktory : [])) {
+        if (!x || !jeUuid(x.id)) continue;
+        const d = await fetch(`${P.SUPABASE_URL}/auth/v1/admin/users/${encodeURIComponent(userId)}/factors/${encodeURIComponent(x.id)}`, { method: 'DELETE', headers: hl, signal: AbortSignal.timeout(8000) });
+        if (!d.ok) {
+          await zapisChybuServeru('admin-novy-spravce', 'Ověření správce se nesmazalo (HTTP ' + d.status + ')', { krok: 'mfa-smazat', stav: d.status, ucet: kdo.id });
+          res.status(502).json({ ok: false, error: 'factor_delete_failed', smazano }); return;
+        }
+        smazano++;
+      }
+      res.status(200).json({ ok: true, smazano }); return;
+    } catch (e) {
+      await zapisChybuServeru('admin-novy-spravce', 'Vynulování ověření spadlo cestou (' + ((e && e.name) || 'chyba') + ')', { krok: 'mfa', kod: (e && e.name) || undefined, ucet: kdo.id });
+      res.status(502).json({ ok: false, error: 'factors_failed' }); return;
+    }
+  }
+
   const heslo = String(body.heslo ?? '');
   if (heslo.length < 8 || heslo.length > 200) { res.status(400).json({ ok: false, error: 'password_too_short' }); return; }
 

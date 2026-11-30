@@ -9870,7 +9870,9 @@ async function _initAppInner(user) {
   // s prázdnou nebo překlepnutou rolí dostal celé admin rozhraní — včetně menu
   // Provize. Neznámá role proto nově končí u pracovníka, ne u správce.
   if (role === 'admin') {
-    showAdmin(profile)
+    // Dvoufázové ověření správce (30. 11. 2026): správa se otevře až po kódu z aplikace
+    // v telefonu (jednou týdně na zařízení). Do té doby se nic ze správy nenačítá.
+    if (await mfaBrana(profile)) showAdmin(profile)
   } else if (role === 'osvec' || role === 'partak') {
     showOsvec(profile)
     // Pravidlo „jen s polohou" dopředu, ať na něj příchod nečeká.
@@ -9883,6 +9885,145 @@ async function _initAppInner(user) {
   }
 }
 
+
+// ============ DVOUFÁZOVÉ OVĚŘENÍ SPRÁVCE (30. 11. 2026) ============
+// Majitel: „u každého správce chci dvoufázové ověření jednou za týden"; vybral aplikaci
+// v telefonu (Google / Microsoft Authenticator) a vynulování plným správcem při ztrátě
+// telefonu. Supabase Auth to umí sám (TOTP): správce si jednou naskenuje QR kód a pak
+// opisuje šestimístný kód. Platnost: 7 dní na zařízení — v tomhle prohlížeči se pamatuje,
+// kdy a kterým telefonem se správce naposled ověřil (mfa_ok_<účet> = { f: faktor, t: čas }).
+// Nové zařízení nebo nový telefon (vynulováno) = ověřit hned. Týká se jen správců.
+// V ukázce (prázdné SUPABASE_URL) se neověřuje.
+const MFA_PLATNOST_MS = 7 * 24 * 3600 * 1000
+function _mfaKlic(uid) { return 'mfa_ok_' + uid }
+function _mfaZapamatuj(uid, faktor) { try { lsSet(_mfaKlic(uid), JSON.stringify({ f: faktor, t: Date.now() })) } catch (e) { console.warn('[ověření]', e && e.message) } }
+// true = smí rovnou do správy; false = ukázala se obrazovka ověření (ta po úspěchu otevře správu sama).
+async function mfaBrana(profile) {
+  if (!SUPABASE_URL) return true
+  const uid = currentUser && currentUser.id
+  if (!uid) return false
+  try {
+    const { data: f, error } = await sb.auth.mfa.listFactors()
+    if (error) throw error
+    const overene = ((f && f.all) || []).filter(x => x.factor_type === 'totp' && x.status === 'verified')
+    if (!overene.length) { mfaUkaz('nastavit', profile); return false }
+    const faktor = overene[0]
+    const ted = Date.now()
+    // Už ověřený v téhle relaci (méně než před týdnem)?
+    try {
+      const { data: aal } = await sb.auth.mfa.getAuthenticatorAssuranceLevel()
+      const totp = ((aal && aal.currentAuthenticationMethods) || []).filter(m => m.method === 'totp').map(m => Number(m.timestamp) * 1000).sort((a, b) => b - a)[0]
+      if (aal && aal.currentLevel === 'aal2' && totp && ted - totp < MFA_PLATNOST_MS) { _mfaZapamatuj(uid, faktor.id); return true }
+    } catch (e) { console.warn('[ověření] úroveň přihlášení:', e && e.message) }
+    // Na tomhle zařízení ověřený tímhle telefonem před méně než týdnem?
+    let ulozeno = null
+    try { ulozeno = JSON.parse(lsGet(_mfaKlic(uid)) || 'null') } catch (e) { ulozeno = null }
+    if (ulozeno && overene.some(x => x.id === ulozeno.f) && ted - Number(ulozeno.t) < MFA_PLATNOST_MS && Number(ulozeno.t) <= ted) return true
+    mfaUkaz('overit', profile, faktor.id)
+    return false
+  } catch (e) {
+    try { denikChybZapis('mfa|chyba', 'Dvoufázové ověření se nenačetlo: ' + ((e && (e.code || e.message)) || e), { kod: (e && e.code) || undefined, stav: (e && e.status) || undefined }) } catch (x) { console.warn('[deník chyb]', x) }
+    mfaUkaz('chyba', profile, null, e)
+    return false
+  }
+}
+function mfaUkaz(rezim, profile, faktorId, chybaPredtim) {
+  if (window.skryjBoot) window.skryjBoot()
+  const stare = document.getElementById('mfa-brana'); if (stare) stare.remove()
+  const ov = document.createElement('div')
+  ov.id = 'mfa-brana'
+  ov.style.cssText = 'position:fixed;inset:0;z-index:10070;background:#1A1714;display:flex;align-items:flex-start;justify-content:center;overflow:auto;padding:28px 16px'
+  const kodPole = '<input id="mfa-kod" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="123456" style="width:100%;box-sizing:border-box;padding:14px;border:1.5px solid var(--brd);border-radius:10px;font-size:26px;letter-spacing:8px;text-align:center;font-family:inherit">'
+  const tlacitka = `<div id="mfa-chyba" style="display:none;margin-top:12px;background:#f7e9e5;color:#9c3b22;border-radius:9px;padding:10px 12px;font-weight:700;font-size:13px"></div>
+    <button type="button" id="mfa-ok" onclick="mfaOvereni()" style="width:100%;margin-top:14px;padding:14px;border:none;border-radius:11px;background:#9c3b22;color:#fff;font-size:16px;font-weight:800;font-family:inherit;cursor:pointer">Ověřit a pokračovat</button>
+    <button type="button" onclick="mfaOdhlasit()" style="width:100%;margin-top:10px;padding:11px;border:1.5px solid #d8cfc2;border-radius:11px;background:#fff;color:#4a4038;font-size:14px;font-weight:700;font-family:inherit;cursor:pointer">Odhlásit se</button>`
+  let obsah = ''
+  if (rezim === 'chyba') {
+    obsah = `<h3 style="margin:0 0 10px;font-size:20px">Dvoufázové ověření se nenačetlo</h3>
+      <p style="font-size:14px;line-height:1.5;color:#4a4038">Nejspíš slabé připojení. Zkuste to znovu za chvíli.</p>
+      <button type="button" onclick="location.reload()" style="width:100%;margin-top:6px;padding:14px;border:none;border-radius:11px;background:#9c3b22;color:#fff;font-size:16px;font-weight:800;font-family:inherit;cursor:pointer">Zkusit znovu</button>
+      <button type="button" onclick="mfaOdhlasit()" style="width:100%;margin-top:10px;padding:11px;border:1.5px solid #d8cfc2;border-radius:11px;background:#fff;color:#4a4038;font-size:14px;font-weight:700;font-family:inherit;cursor:pointer">Odhlásit se</button>`
+  } else if (rezim === 'overit') {
+    obsah = `<h3 style="margin:0 0 8px;font-size:20px">🔐 Ověření správce</h3>
+      <p style="font-size:14px;line-height:1.5;color:#4a4038;margin:0 0 14px">Otevřete v telefonu aplikaci <b>Google Authenticator</b> nebo <b>Microsoft Authenticator</b> a opište šestimístné číslo u řádku <b>Moje Stavba</b>. Na tomhle zařízení se pak týden nebudeme ptát.</p>
+      ${kodPole}${tlacitka}
+      <p style="font-size:12px;color:#8a7f72;margin:14px 0 0">Ztratili jste telefon? Ať vám plný správce v Přístupech → Správci vynuluje dvoufázové ověření.</p>`
+  } else {
+    obsah = `<h3 style="margin:0 0 8px;font-size:20px">🔐 Nastavte dvoufázové ověření</h3>
+      <p style="font-size:14px;line-height:1.5;color:#4a4038;margin:0 0 10px">Správa je chráněná kódem z telefonu. Nastavuje se jednou, trvá to dvě minuty:</p>
+      <ol style="font-size:14px;line-height:1.55;color:#4a4038;margin:0 0 12px;padding-left:20px">
+        <li>Stáhněte si do telefonu zdarma <b>Google Authenticator</b> nebo <b>Microsoft Authenticator</b>.</li>
+        <li>V aplikaci dejte <b>Přidat</b> (＋) → <b>Naskenovat QR kód</b> a namiřte telefon na kód níž.</li>
+        <li>Opište šestimístné číslo, které se v aplikaci objeví u řádku <b>Moje Stavba</b>.</li>
+      </ol>
+      <div id="mfa-qr" style="display:flex;justify-content:center;align-items:center;min-height:200px;background:#fff;border:1px solid var(--brd);border-radius:12px;margin-bottom:8px;color:#8a7f72;font-size:13px">Připravuji QR kód…</div>
+      <details style="font-size:12.5px;color:#6b6157;margin-bottom:12px"><summary style="cursor:pointer">Nejde naskenovat? Opište klíč ručně</summary><div id="mfa-tajne" style="margin-top:6px;font-family:monospace;font-size:14px;word-break:break-all;background:#f4efe6;padding:8px;border-radius:8px"></div></details>
+      ${kodPole}${tlacitka}`
+  }
+  ov.innerHTML = `<div style="background:#fff;border-radius:16px;max-width:420px;width:100%;padding:24px;box-shadow:0 12px 40px rgba(0,0,0,.35)">${obsah}</div>`
+  ov._profile = profile
+  ov._faktor = faktorId || null
+  document.body.appendChild(ov)
+  const pole = ov.querySelector('#mfa-kod')
+  if (pole) {
+    pole.addEventListener('input', () => { pole.value = pole.value.replace(/\D/g, '').slice(0, 6); if (pole.value.length === 6) mfaOvereni() })
+    pole.addEventListener('keydown', e => { if (e.key === 'Enter') mfaOvereni() })
+    setTimeout(() => { try { pole.focus() } catch (e) { console.warn('[ověření]', e && e.message) } }, 60)
+  }
+  if (rezim === 'nastavit') mfaPriprav(ov)
+}
+// Nový telefon: staré nedokončené nastavení pryč, nový QR kód.
+async function mfaPriprav(ov) {
+  const qr = ov.querySelector('#mfa-qr')
+  try {
+    const { data: f } = await sb.auth.mfa.listFactors()
+    for (const x of ((f && f.all) || []).filter(x => x.factor_type === 'totp' && x.status !== 'verified')) {
+      try { await sb.auth.mfa.unenroll({ factorId: x.id }) } catch (e) { console.warn('[ověření] úklid:', e && e.message) }
+    }
+    const { data, error } = await sb.auth.mfa.enroll({ factorType: 'totp', issuer: 'Moje Stavba', friendlyName: 'Moje Stavba ' + new Date().toISOString().slice(0, 16) })
+    if (error) throw error
+    if (!ov.isConnected) return
+    ov._faktor = data.id
+    const src = String((data.totp && data.totp.qr_code) || '')
+    qr.innerHTML = /^data:image\//.test(src) ? `<img src="${escAttr(src)}" alt="QR kód" style="width:200px;height:200px">` : 'QR kód se nepodařilo ukázat — opište klíč ručně'
+    const tajne = ov.querySelector('#mfa-tajne'); if (tajne) tajne.textContent = String((data.totp && data.totp.secret) || '')
+  } catch (e) {
+    const kod = String((e && e.code) || '')
+    qr.textContent = /not_enabled/.test(kod) ? 'Dvoufázové ověření není v Supabase zapnuté — dejte vědět majiteli.' : 'QR kód se nepodařilo připravit: ' + ((e && e.message) || kod || 'chyba') + '. Zkuste stránku obnovit.'
+    try { denikChybZapis('mfa|nastaveni', 'Nastavení dvoufázového ověření se nepovedlo (' + (kod || (e && e.status) || 'chyba') + ')', { kod: kod || undefined, stav: (e && e.status) || undefined }) } catch (x) { console.warn('[deník chyb]', x) }
+  }
+}
+let _mfaBezi = false
+async function mfaOvereni() {
+  if (_mfaBezi) return
+  const ov = document.getElementById('mfa-brana'); if (!ov) return
+  const pole = ov.querySelector('#mfa-kod'), chyba = ov.querySelector('#mfa-chyba'), tl = ov.querySelector('#mfa-ok')
+  const rekni = t => { chyba.textContent = t; chyba.style.display = 'block' }
+  chyba.style.display = 'none'
+  const kod = String((pole && pole.value) || '').replace(/\D/g, '')
+  if (kod.length !== 6) { rekni('Opište všech šest číslic.'); return }
+  if (!ov._faktor) { rekni('QR kód ještě není připravený — chvilku počkejte.'); return }
+  const uid = currentUser && currentUser.id
+  _mfaBezi = true; tl.disabled = true; tl.textContent = 'Ověřuji…'
+  try {
+    const { error } = await sb.auth.mfa.challengeAndVerify({ factorId: ov._faktor, code: kod })
+    if (error) {
+      const k = String(error.code || '')
+      rekni(/verification_failed|invalid/i.test(k + ' ' + (error.message || '')) ? 'Kód nesedí. Opište aktuální číslo z aplikace — mění se každých 30 vteřin.' : 'Ověření se nepovedlo: ' + (error.message || k))
+      pole.value = ''; pole.focus()
+      try { denikChybZapis('mfa|kod', 'Kód dvoufázového ověření nesedí (' + (k || error.status || 'chyba') + ')', { kod: k || undefined }, { trida: /verification_failed|invalid/i.test(k) ? 'udalost' : 'chyba' }) } catch (x) { console.warn('[deník chyb]', x) }
+      return
+    }
+    if (!currentUser || currentUser.id !== uid) { ov.remove(); return }
+    _mfaZapamatuj(uid, ov._faktor)
+    const profile = ov._profile || currentProfile
+    ov.remove()
+    try { denikChybZapis('mfa|ok', 'Dvoufázové ověření správce prošlo', null, { trida: 'udalost' }) } catch (x) { console.warn('[deník chyb]', x) }
+    showAdmin(profile)
+  } catch (e) { rekni('Ověření se nepovedlo: ' + ((e && e.message) || e)) }
+  finally { _mfaBezi = false; if (tl.isConnected) { tl.disabled = false; tl.textContent = 'Ověřit a pokračovat' } }
+}
+function mfaOdhlasit() { const ov = document.getElementById('mfa-brana'); if (ov) ov.remove(); try { doLogout() } catch (e) { location.reload() } }
 
 // ============ PASSWORD RECOVERY ============
 function showPasswordRecovery() {
@@ -9991,7 +10132,7 @@ function showLogin(duvod) {
   // Okno s podmínkami patří přihlášenému — nesmí zůstat viset nad přihlášením (23. 11. 2026).
   { const so = document.getElementById('souhlas-overlay'); if (so) so.remove() }
   // Okna správce (heslo, práva správců) taky — i s tím, co v nich bylo napsané (30. 11. 2026).
-  for (const idOkna of ['heslo-spravce-okno', 'spravce-okno']) { const o = document.getElementById(idOkna); if (o) o.remove() }
+  for (const idOkna of ['heslo-spravce-okno', 'spravce-okno', 'mfa-brana']) { const o = document.getElementById(idOkna); if (o) o.remove() }
   try { _hesloSpravceUklada = false } catch (e) { /* proměnná ještě není (showLogin před dočtením skriptu) */ }
   if (window.skryjBoot) window.skryjBoot()   // úvodní obrazovka pryč — víme, co ukázat
   document.getElementById('login').style.display = 'flex'
@@ -12139,6 +12280,7 @@ async function nactiSpravce() {
       <div style="display:flex;gap:6px;flex-wrap:wrap">${ja1 ? '' : `
         <button type="button" style="${tl}" onclick="spravceOtevri('${jsStr(a.id)}')">Práva</button>
         ${prava ? `<button type="button" style="${tl}" onclick="spravceNoveHeslo('${jsStr(a.id)}')">Nové heslo</button>` : ''}
+        <button type="button" style="${tl}" onclick="spravceVynulujOvereni('${jsStr(a.id)}')" title="Když správce přišel o telefon s aplikací pro ověření">Vynulovat ověření</button>
         ${prava || a.is_active === false ? `<button type="button" style="${tl}" onclick="spravcePrepniPristup('${jsStr(a.id)}', ${a.is_active === false ? 'true' : 'false'})">${a.is_active === false ? 'Zapnout přístup' : 'Vypnout přístup'}</button>` : ''}`}
       </div>
     </div>`
@@ -12251,6 +12393,19 @@ async function spravceNoveHeslo(id) {
     const j = await resp.json().catch(() => ({}))
     showToast(resp.ok && j.ok ? '✅ Heslo změněno' : '❌ Heslo se nezměnilo (' + (j.error || resp.status) + ')')
   } catch (e) { showToast('❌ Heslo se nezměnilo: ' + ((e && e.message) || e)) }
+}
+// Správce přišel o telefon: smaže se jeho dvoufázové ověření, při dalším přihlášení si ho nastaví znovu.
+async function spravceVynulujOvereni(id) {
+  if (!jePlnySpravce() || id === (currentUser && currentUser.id)) return
+  const a = _spravci.find(x => x.id === id); if (!a) return
+  if (!confirm('Vynulovat dvoufázové ověření správci ' + (a.full_name || a.email || '') + '? Při dalším přihlášení si ho nastaví znovu (nový QR kód). Dělejte to jen, když přišel o telefon.')) return
+  try {
+    const { data: rel } = await sb.auth.getSession()
+    const token = rel && rel.session && rel.session.access_token
+    const resp = await fetch('/api/admin-novy-spravce', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token }, body: JSON.stringify({ akce: 'mfa-reset', userId: id }) })
+    const j = await resp.json().catch(() => ({}))
+    showToast(resp.ok && j.ok ? '✅ Ověření vynulováno (' + (j.smazano || 0) + ') — při dalším přihlášení si ho nastaví znovu' : '❌ Nepodařilo se (' + (j.error || resp.status) + ')')
+  } catch (e) { showToast('❌ Nepodařilo se: ' + ((e && e.message) || e)) }
 }
 async function spravcePrepniPristup(id, zapnout) {
   if (!jePlnySpravce() || id === (currentUser && currentUser.id)) return
