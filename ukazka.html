@@ -18545,45 +18545,68 @@ function _fotkaInicialy(img) {
 // 20 s zkusí JEDNU vzdanou fotku naslepo mimo stránku (sonda); když se načte, spojení
 // k úložišti je zpátky a všechny vzdané se načtou znovu. Fotka, která opravdu chybí
 // (smazaná), se takhle vrací nejvýš třikrát — pak zůstanou iniciály.
-let _fotkaOzivKdy = 0, _fotkaSondaOd = 0, _fotkaSondaPoradi = 0
+let _fotkaOzivKdy = 0, _fotkaSondaOd = 0, _fotkaSondaPoradi = 0, _fotkaSonda = null
+const _fotkaSondy = new Map()       // adresa (bez &r=) → { n, kdy } nezdary sondy; víc kopií téže fotky = jeden počet
 function _fotkaOzivVzdane(hned) {
   try {
     if (document.visibilityState !== 'visible' || navigator.onLine === false) return
     const ted = Date.now()
     if (_fotkaSondaOd && ted - _fotkaSondaOd < 15000) return          // sonda ještě běží
     if (!hned && ted - _fotkaOzivKdy < 20000) return
-    const vzdane = [...document.querySelectorAll('img[data-vzdano]')].filter(i => i.isConnected && (i.dataset.zdroj || i.dataset.p) && Number(i.dataset.oziv || 0) < 3
-      && (Number(i.dataset.sonda || 0) < 3 || ted - Number(i.dataset.sondaKdy || 0) > 5 * 60000))
+    // Sonda míří na adresu, která se zkoušela naposled (dataset.p — po chybě zmenšeniny je
+    // to velká fotka): fotka, které chybí jen zmenšenina, by jinak návrat nepoznala nikdy.
+    const adresaSondy = i => i.dataset.p || i.dataset.zdroj || ''
+    const smiSondu = i => { const z = _fotkaSondy.get(adresaSondy(i)); return !z || z.n < 3 || ted - z.kdy > 5 * 60000 }
+    const vzdane = [...document.querySelectorAll('img[data-vzdano]')].filter(i => i.isConnected && adresaSondy(i) && Number(i.dataset.oziv || 0) < 3 && smiSondu(i))
     if (!vzdane.length) return
     _fotkaOzivKdy = ted; _fotkaSondaOd = ted
-    const vzor = vzdane[_fotkaSondaPoradi++ % vzdane.length]          // pokaždé jiná — jedna smazaná fotka nesmí zdržet ostatní
-    const sonda = new Image()
+    const cil = adresaSondy(vzdane[_fotkaSondaPoradi++ % vzdane.length])   // pokaždé jiná — jedna smazaná fotka nesmí zdržet ostatní
+    // Předchozí sonda, která visí déle než 15 s, se zahodí — její pozdní výsledek už nic nespustí.
+    if (_fotkaSonda) { _fotkaSonda.onload = _fotkaSonda.onerror = null; try { _fotkaSonda.src = '' } catch (e) { console.warn('[fotky] sonda:', e && e.message) } }
+    const sonda = _fotkaSonda = new Image()
     // Sonda se nenačetla: buď spojení ještě není, nebo tahle fotka v úložišti není —
-    // po třech nezdarech si dá 5 minut pauzu (delší výpadek nesmí fotky odepsat navždy,
-    // smazaná fotka se zase nesmí zkoušet pořád).
+    // po třech nezdarech si ta adresa dá 5 minut pauzu (delší výpadek nesmí fotky odepsat
+    // navždy, smazaná fotka se zase nesmí zkoušet pořád).
     sonda.onerror = () => {
-      _fotkaSondaOd = 0
-      const uz = Date.now() - Number(vzor.dataset.sondaKdy || 0) > 5 * 60000 ? 0 : Number(vzor.dataset.sonda || 0)
-      vzor.dataset.sonda = String(uz + 1); vzor.dataset.sondaKdy = String(Date.now())
+      if (_fotkaSonda !== sonda) return
+      _fotkaSonda = null; _fotkaSondaOd = 0
+      const z = _fotkaSondy.get(cil)
+      _fotkaSondy.set(cil, { n: (z && Date.now() - z.kdy <= 5 * 60000 ? z.n : 0) + 1, kdy: Date.now() })
+      if (_fotkaSondy.size > 300) _fotkaSondy.delete(_fotkaSondy.keys().next().value)
     }
     sonda.onload = () => {
-      _fotkaSondaOd = 0
+      if (_fotkaSonda !== sonda) return
+      _fotkaSonda = null; _fotkaSondaOd = 0
+      _fotkaSondy.delete(cil)
       _fotkaVzdano.clear()
+      // Návrat po výpadku je jedna dávka (každá fotka jednou) a vědomě jde mimo společnou
+      // pojistku 40 opakování / 10 min: tu výpadek sám vyčerpal a fotky by se pak vracely
+      // až za deset minut. Dávka je nejvýš jednou za 20 s, nejvýš 150 fotek a každá fotka
+      // se takhle vrátí nejvýš třikrát; další opakování už zase jdou přes pojistku.
+      let davka = 0
       for (const img of document.querySelectorAll('img[data-vzdano]')) {
         const zdroj = img.dataset.zdroj || img.dataset.p
         if (!img.isConnected || !zdroj || Number(img.dataset.oziv || 0) >= 3) continue
+        if (++davka > 150) break
         img.dataset.oziv = String(Number(img.dataset.oziv || 0) + 1)
         for (const k of ['vzdano', 'k', 'h', 'n', 'cekam', 'od', 'odSrc']) delete img.dataset[k]
-        img.onload = () => { delete img.dataset.cekam; if (img.previousElementSibling) img.previousElementSibling.style.display = 'none'; _fotkaPamatuj(img) }
+        img.onload = () => { delete img.dataset.cekam; _fotkaPamatuj(img) }
         img.style.display = ''
         img.src = _fotkaSR(zdroj)
       }
     }
-    sonda.src = _fotkaSR(vzor.dataset.zdroj || vzor.dataset.p)
+    sonda.src = _fotkaSR(cil)
   } catch (e) { console.warn('[fotky] návrat po výpadku:', e && e.message) }
 }
 window.addEventListener('online', () => setTimeout(() => _fotkaOzivVzdane(true), 1500))
 function _fotkaPamatuj(img) {
+  // Fotka se načetla: iniciály, které pod ní zůstaly svítit po dřívějším vzdání, schovat
+  // (ať už ji vrátilo běžné opakování, hlídač, nebo návrat po výpadku).
+  if (img.naturalWidth > 0 && img.style.display !== 'none') {
+    delete img.dataset.vzdano
+    const ini = img.previousElementSibling
+    if (ini && ini.style.display === 'flex' && !ini.matches('img')) ini.style.display = 'none'
+  }
   const z = img.dataset.zdroj
   if (z && img.naturalWidth > 0 && img.getAttribute('src') !== z) { _fotkaNahrada.set(z, img.getAttribute('src')); _fotkaVzdano.delete(z) }
   // Kolo téhle adresy skončilo — mapa nesmí držet obrázky (a s nimi starý rozpis).
