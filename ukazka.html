@@ -3385,6 +3385,16 @@ setTimeout(function brzda() {
 
         <!-- PŘÍSTUPY -->
         <div id="v-pristupy" class="view">
+          <!-- SPRÁVCI A JEJICH PRÁVA PO SEKCÍCH (30. 11. 2026) — vidí jen plný správce a jen
+               když v databázi proběhla supabase-migrace-prava-spravcu.sql. -->
+          <div class="card" id="spravci-karta" style="display:none;margin-bottom:16px">
+            <div class="card-h" style="flex-wrap:wrap;gap:10px">
+              <h4>🛡️ Správci</h4>
+              <span style="font-size:12px;color:var(--text3)">Kdo má přístup do správy a co v ní smí. Zakládat správce a měnit práva smí jen plný správce.</span>
+              <button type="button" onclick="spravceOtevri(null)" style="margin-left:auto;padding:8px 14px;border:none;border-radius:8px;background:#211D1A;color:#fff;font-size:13px;font-weight:700;font-family:inherit;cursor:pointer">＋ Nový správce</button>
+            </div>
+            <div id="spravci-seznam" style="padding:4px 0"></div>
+          </div>
           <div class="card">
             <div class="card-h" style="flex-wrap:wrap;gap:10px">
               <h4><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:18px;height:18px;flex-shrink:0;vertical-align:-3px;margin-right:7px"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>Přihlášení do aplikace</h4>
@@ -8763,6 +8773,11 @@ function _dnPanel(sekce, text, extra) {
     if (!DN_DEMO && typeof window.fetch === 'function') {
       const puv = window.fetch
       window.fetch = function (vstup, nastaveni) {
+        // Práva správců (30. 11. 2026): funkce na serveru, které omezený správce nesmí.
+        try {
+          const zakazApi = typeof pravaZakazApi === 'function' ? pravaZakazApi((vstup && vstup.url) || vstup, (nastaveni && nastaveni.method) || (vstup && vstup.method)) : ''
+          if (zakazApi) { pravaOhlasZakaz(zakazApi); return Promise.resolve(new Response(JSON.stringify({ ok: false, error: 'forbidden' }), { status: 403, headers: { 'Content-Type': 'application/json' } })) }
+        } catch (e) { console.warn('[práva správce]', e && e.message) }
         const t0 = Date.now()
         const p = puv.call(window, vstup, nastaveni)
         try { _dnWeb(p, vstup, nastaveni, t0) } catch (e) {}
@@ -8813,6 +8828,16 @@ async function _dotazSObnovenymPrihlasenim(vstup, nastaveni) {
 function _sbFetch(vstup, nastaveni) {
   let url = ''
   try { url = String((vstup && vstup.url) || vstup) } catch (e) {}
+  // Práva správců po sekcích (30. 11. 2026): zápis, na který omezený správce nemá
+  // „upravuje", se zastaví tady — jako odmítnutí databází (403, kód 42501), takže ho
+  // každé místo v appce zpracuje jako dosavadní „zápis nepovolen".
+  try {
+    const zakaz = typeof pravaZakazZapisu === 'function' ? pravaZakazZapisu(url, (nastaveni && nastaveni.method) || (vstup && vstup.method), nastaveni && nastaveni.body) : ''
+    if (zakaz) {
+      pravaOhlasZakaz(zakaz)
+      return Promise.resolve(new Response(JSON.stringify({ code: '42501', message: zakaz, details: null, hint: 'prava-spravce' }), { status: 403, headers: { 'Content-Type': 'application/json' } }))
+    }
+  } catch (e) { console.warn('[práva správce]', e && e.message) }
   if (/\/(rest|storage|functions)\/v1\//.test(url) && _jsemPrihlaseny() && _jdeSVerejnymKlicem(nastaveni)) {
     return _dotazSObnovenymPrihlasenim(vstup, nastaveni)
   }
@@ -10373,7 +10398,11 @@ function showAdmin(profile) {
   // se případně opraví na číslo bez shody s jiným správcem.
   ukazKodSpravce(profile)
   nactiKodySpravcu()
-  loadDashboard()
+  // Práva správců: nabídka a nástěnka podle toho, co smí vidět. Kdo nástěnku nevidí,
+  // začíná v první povolené sekci (a nástěnka se pro něj ani nenačítá).
+  pravaNaObrazovku()
+  if (smiVidetSekci('dashboard')) loadDashboard()
+  else { const prvni = prvniPovolenaSekce(); if (prvni) sv(prvni, document.querySelector(`.sb-a[onclick*="sv('${prvni}'"]`)) }
   // Vrátit správce tam, kde skončil. Až po načtení nástěnky, ať se nepřepíše.
   setTimeout(obnovPosledniSekci, 0)
   // Upomínka na chybějící doklady. Až po dokreslení a s odstupem, ať se kvůli
@@ -12009,7 +12038,153 @@ ${rows || '<div class="empty">Žádná přihlášení za posledních 30 dní</di
   setTimeout(() => URL.revokeObjectURL(url), 60000)
 }
 
+// ===== SPRÁVCI V PŘÍSTUPECH (30. 11. 2026) — seznam správců, založení, práva po sekcích =====
+let _spravci = []
+async function nactiSpravce() {
+  const karta = document.getElementById('spravci-karta'), seznam = document.getElementById('spravci-seznam')
+  if (!karta || !seznam) return
+  if (!jePlnySpravce()) { karta.style.display = 'none'; return }
+  const { data, error } = await sb.from('profiles').select('id, full_name, email, is_active, prava_spravce, last_seen_at').eq('role', 'admin').order('full_name')
+  // Sloupec prava_spravce ještě není (migrace neproběhla) → karta se neukazuje vůbec.
+  if (error) { karta.style.display = 'none'; if (!/42703|prava_spravce/.test(String(error.code) + ' ' + String(error.message))) console.warn('[správci] načtení:', error.message); return }
+  _spravci = data || []
+  const ja = currentUser && currentUser.id
+  const tl = 'padding:6px 11px;border:1px solid var(--brd);border-radius:7px;background:#fff;font-size:12px;font-weight:700;font-family:inherit;cursor:pointer'
+  seznam.innerHTML = _spravci.map(a => {
+    const prava = a.prava_spravce && typeof a.prava_spravce === 'object' ? a.prava_spravce : null
+    const kolik = prava ? SEKCE_SPRAVCE.filter(x => prava[x[0]] === 'u' || prava[x[0]] === 'c').length : 0
+    const stitek = !prava ? '<span class="pill pg">plný správce</span>'
+      : '<span class="pill" style="background:#f4efe6;color:#6b6157">omezený · ' + kolik + ' z ' + SEKCE_SPRAVCE.length + ' sekcí</span>'
+    const vypnuty = a.is_active === false ? ' <span class="pill" style="background:#f7e9e5;color:#9c3b22">přístup vypnutý</span>' : ''
+    const ja1 = a.id === ja
+    return `<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 16px;border-top:1px solid var(--brd)">
+      <div style="min-width:180px;flex:1"><b>${escAttr(a.full_name || '—')}</b>${ja1 ? ' <span style="font-size:12px;color:var(--text3)">(to jste vy)</span>' : ''}<div style="font-size:12px;color:var(--text3)">${escAttr(a.email || '')}</div></div>
+      <div>${stitek}${vypnuty}</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">${ja1 ? '' : `
+        <button type="button" style="${tl}" onclick="spravceOtevri('${jsStr(a.id)}')">Práva</button>
+        ${prava ? `<button type="button" style="${tl}" onclick="spravceNoveHeslo('${jsStr(a.id)}')">Nové heslo</button>` : ''}
+        <button type="button" style="${tl}" onclick="spravcePrepniPristup('${jsStr(a.id)}', ${a.is_active === false ? 'true' : 'false'})">${a.is_active === false ? 'Zapnout přístup' : 'Vypnout přístup'}</button>`}
+      </div>
+    </div>`
+  }).join('') || '<div style="padding:14px 16px;color:var(--text3)">Žádní správci</div>'
+  karta.style.display = ''
+}
+// Okno: nový správce (id = null) nebo práva stávajícího.
+function spravceOtevri(id) {
+  if (!jePlnySpravce()) return
+  const a = id ? _spravci.find(x => x.id === id) : null
+  if (id && !a) return
+  const prava = a && a.prava_spravce && typeof a.prava_spravce === 'object' ? a.prava_spravce : null
+  const plny = !!a && !prava
+  const stare = document.getElementById('spravce-okno'); if (stare) stare.remove()
+  const pole = 'width:100%;padding:10px;border:1.5px solid var(--brd);border-radius:8px;font-size:14px;font-family:inherit;box-sizing:border-box'
+  const radky = SEKCE_SPRAVCE.map(([sid, nazev]) => {
+    const v = prava ? (prava[sid] === 'u' ? 'u' : prava[sid] === 'c' ? 'c' : '') : (a ? 'u' : '')
+    const volba = (h, text) => `<label style="display:inline-flex;align-items:center;gap:5px;font-size:13px;cursor:pointer;white-space:nowrap"><input type="radio" name="spr-${sid}" value="${h}" ${v === h ? 'checked' : ''}> ${text}</label>`
+    return `<tr><td style="padding:7px 8px;font-weight:600">${escAttr(nazev)}</td><td style="padding:7px 8px">${volba('', 'Nevidí')}</td><td style="padding:7px 8px">${volba('c', 'Prohlíží')}</td><td style="padding:7px 8px">${volba('u', 'Upravuje')}</td></tr>`
+  }).join('')
+  const ov = document.createElement('div')
+  ov.id = 'spravce-okno'
+  ov.dataset.id = id || ''
+  ov.style.cssText = 'position:fixed;inset:0;z-index:10050;background:rgba(0,0,0,.5);display:flex;align-items:flex-start;justify-content:center;overflow:auto;padding:24px 12px'
+  ov.innerHTML = `<div style="background:#fff;border-radius:14px;max-width:640px;width:100%;padding:22px;box-shadow:0 12px 40px rgba(0,0,0,.3)">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px"><h3 style="margin:0;font-size:18px">${a ? 'Práva správce — ' + escAttr(a.full_name || '') : 'Nový správce'}</h3>
+      <button type="button" onclick="document.getElementById('spravce-okno').remove()" style="border:none;background:none;font-size:22px;cursor:pointer;line-height:1">×</button></div>
+    ${a ? '' : `<div style="display:grid;gap:10px;margin-bottom:14px">
+      <div><label style="font-size:12px;color:var(--text3)">Jméno a příjmení</label><input id="spr-jmeno" type="text" style="${pole}" autocomplete="off"></div>
+      <div><label style="font-size:12px;color:var(--text3)">E-mail (tím se bude přihlašovat)</label><input id="spr-email" type="email" style="${pole}" autocomplete="off" autocapitalize="none"></div>
+      <div><label style="font-size:12px;color:var(--text3)">Heslo (aspoň 8 znaků — řeknete mu ho)</label><input id="spr-heslo" type="text" style="${pole}" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+    </div>`}
+    <label style="display:flex;align-items:center;gap:8px;padding:10px 12px;border:1.5px solid var(--brd);border-radius:9px;margin-bottom:12px;cursor:pointer;font-size:14px"><input type="checkbox" id="spr-plny" ${plny ? 'checked' : ''} onchange="document.getElementById('spr-tabulka').style.display = this.checked ? 'none' : ''"> <span><b>Plný správce</b> — vidí a smí všechno, zakládá další správce</span></label>
+    <div id="spr-tabulka" style="${plny ? 'display:none' : ''}">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;font-size:12px">
+        <button type="button" onclick="spravceVse('')" style="padding:5px 10px;border:1px solid var(--brd);border-radius:7px;background:#fff;font-family:inherit;cursor:pointer">Vše nevidí</button>
+        <button type="button" onclick="spravceVse('c')" style="padding:5px 10px;border:1px solid var(--brd);border-radius:7px;background:#fff;font-family:inherit;cursor:pointer">Vše prohlíží</button>
+        <button type="button" onclick="spravceVse('u')" style="padding:5px 10px;border:1px solid var(--brd);border-radius:7px;background:#fff;font-family:inherit;cursor:pointer">Vše upravuje</button>
+      </div>
+      <div style="max-height:46vh;overflow:auto;border:1px solid var(--brd);border-radius:9px"><table style="width:100%;border-collapse:collapse;font-size:13px"><tbody>${radky}</tbody></table></div>
+      <p style="font-size:12px;color:var(--text3);margin:8px 0 0">Peníze (sazby, provize) vidí a mění jen ten, kdo má Provize na „Upravuje". Kdo má jen Docházku, kartu člověka otevře ke čtení.</p>
+    </div>
+    <div id="spr-chyba" style="display:none;margin-top:12px;background:#f7e9e5;color:#9c3b22;border-radius:9px;padding:10px 12px;font-weight:700;font-size:13px"></div>
+    <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:16px">
+      <button type="button" onclick="document.getElementById('spravce-okno').remove()" style="padding:11px 16px;border:1.5px solid var(--brd);border-radius:9px;background:#fff;font-weight:700;font-family:inherit;cursor:pointer">Zrušit</button>
+      <button type="button" id="spr-ulozit" onclick="spravceUloz()" style="padding:11px 18px;border:none;border-radius:9px;background:#9c3b22;color:#fff;font-weight:800;font-family:inherit;cursor:pointer">${a ? 'Uložit práva' : 'Založit správce'}</button>
+    </div></div>`
+  document.body.appendChild(ov)
+}
+function spravceVse(h) { for (const [sid] of SEKCE_SPRAVCE) { const r = document.querySelector(`#spravce-okno input[name="spr-${sid}"][value="${h}"]`); if (r) r.checked = true } }
+function spravcePravaZOkna() {
+  if (document.getElementById('spr-plny')?.checked) return null
+  const p = {}
+  for (const [sid] of SEKCE_SPRAVCE) { const r = document.querySelector(`#spravce-okno input[name="spr-${sid}"]:checked`); if (r && (r.value === 'c' || r.value === 'u')) p[sid] = r.value }
+  return p
+}
+let _spravceUklada = false
+async function spravceUloz() {
+  if (_spravceUklada || !jePlnySpravce()) return
+  const ov = document.getElementById('spravce-okno'); if (!ov) return
+  const chyba = ov.querySelector('#spr-chyba'), tl = ov.querySelector('#spr-ulozit')
+  const rekni = t => { chyba.textContent = t; chyba.style.display = 'block' }
+  chyba.style.display = 'none'
+  const id = ov.dataset.id || '', prava = spravcePravaZOkna()
+  if (prava && !Object.keys(prava).length) { rekni('Vyberte aspoň jednu sekci, kterou správce uvidí — nebo zaškrtněte „Plný správce".'); return }
+  if (prava === null && !confirm('Plný správce vidí a smí úplně všechno, včetně Provizí a zakládání dalších správců. Opravdu?')) return
+  _spravceUklada = true; tl.disabled = true
+  try {
+    if (id) {
+      const { data, error } = await sb.from('profiles').update({ prava_spravce: prava }).eq('id', id).eq('role', 'admin').select('id, prava_spravce')
+      if (error) { rekni('Práva se neuložila: ' + error.message); return }
+      // Databáze cizí zásah potichu vrátí — ověřit, že se opravdu zapsalo, co jsme chtěli.
+      if (!data || !data.length || JSON.stringify(data[0].prava_spravce || null) !== JSON.stringify(prava)) { rekni('Práva se neuložila — databáze změnu nepřijala.'); return }
+      showToast('✅ Práva uložena — projeví se do pár minut nebo po novém přihlášení')
+    } else {
+      const jmeno = ov.querySelector('#spr-jmeno').value.trim(), email = ov.querySelector('#spr-email').value.trim(), heslo = ov.querySelector('#spr-heslo').value
+      if (jmeno.length < 2) { rekni('Napište jméno.'); return }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { rekni('Napište platný e-mail.'); return }
+      if (heslo.length < 8) { rekni('Heslo musí mít aspoň 8 znaků.'); return }
+      const { data: rel } = await sb.auth.getSession()
+      const token = rel && rel.session && rel.session.access_token
+      if (!token) { rekni('Přihlášení vypršelo — obnovte stránku a zkuste to znovu.'); return }
+      const resp = await fetch('/api/admin-novy-spravce', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+        body: JSON.stringify({ akce: 'zalozit', jmeno, email, heslo, prava, plny: prava === null }) })
+      const j = await resp.json().catch(() => ({}))
+      if (!resp.ok || !j.ok) {
+        const proc = { email_exists: 'Účet s tímhle e-mailem už existuje.', chybi_migrace: 'V databázi ještě neproběhl skript práv správců.', jen_plny_spravce: 'Správce smí založit jen plný správce.',
+          password_too_short: 'Heslo musí mít aspoň 8 znaků.', invalid_email: 'E-mail není platný.', rate_limited: 'Moc pokusů — zkuste to za chvíli.', server_not_configured: 'Server nemá nastavený klíč.' }
+        rekni('Správce se nezaložil: ' + (proc[j.error] || j.error || ('HTTP ' + resp.status))); return
+      }
+      showToast('✅ Správce založen — přihlásí se e-mailem a heslem, které jste zadali')
+    }
+    ov.remove()
+    nactiSpravce()
+  } catch (e) { rekni('Nepovedlo se: ' + ((e && e.message) || e)) }
+  finally { _spravceUklada = false; if (tl.isConnected) tl.disabled = false }
+}
+async function spravceNoveHeslo(id) {
+  if (!jePlnySpravce()) return
+  const a = _spravci.find(x => x.id === id); if (!a) return
+  const heslo = prompt('Nové heslo pro ' + (a.full_name || a.email || 'správce') + ' (aspoň 8 znaků):') || ''
+  if (!heslo) return
+  if (heslo.length < 8) { showToast('⚠️ Heslo musí mít aspoň 8 znaků'); return }
+  try {
+    const { data: rel } = await sb.auth.getSession()
+    const token = rel && rel.session && rel.session.access_token
+    const resp = await fetch('/api/admin-novy-spravce', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token }, body: JSON.stringify({ akce: 'heslo', userId: id, heslo }) })
+    const j = await resp.json().catch(() => ({}))
+    showToast(resp.ok && j.ok ? '✅ Heslo změněno' : '❌ Heslo se nezměnilo (' + (j.error || resp.status) + ')')
+  } catch (e) { showToast('❌ Heslo se nezměnilo: ' + ((e && e.message) || e)) }
+}
+async function spravcePrepniPristup(id, zapnout) {
+  if (!jePlnySpravce() || id === (currentUser && currentUser.id)) return
+  const a = _spravci.find(x => x.id === id); if (!a) return
+  if (!zapnout && !confirm('Vypnout přístup správci ' + (a.full_name || '') + '? Do appky se pak nepřihlásí.')) return
+  const { data, error } = await sb.from('profiles').update({ is_active: !!zapnout }).eq('id', id).eq('role', 'admin').select('id')
+  if (error || !data || !data.length) { showToast('❌ Nepodařilo se uložit' + (error ? ': ' + error.message : '')); return }
+  showToast(zapnout ? '✅ Přístup zapnut' : '✅ Přístup vypnut')
+  nactiSpravce()
+}
 async function loadAccess() {
+  nactiSpravce().catch(e => console.warn('[správci]', e && e.message))
   const tbody = document.getElementById('access-table')
   if (!tbody) return
   tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;padding:20px;color:var(--text3)">Načítám...</td></tr>'
@@ -36952,7 +37127,162 @@ async function mmiVidelJsem(klice) {
   nactiPresunyMmiNaNastenku()
 }
 
+// ===== PRÁVA SPRÁVCŮ PO SEKCÍCH (30. 11. 2026) =====
+// Majitel: „aby admin mohl zakládat admina… povolit mu, co tam může dělat — jen prohlížet,
+// jen upravovat — ať si vybere, jaké sekce se adminovi novému povolí a zobrazí."
+// Rozhodnutí (dialog 30. 11.): u každé sekce nevidí / prohlíží / upravuje; zamčené v appce
+// i v databázi; správce zakládají a práva mění jen plní správci.
+// Práva jsou v profiles.prava_spravce (supabase-migrace-prava-spravcu.sql): prázdné = plný
+// správce, jinak { sekce: 'u' | 'c' }; sekce, která v seznamu není = nevidí.
+// DOKUD MIGRACE NEPROBĚHLA, sloupec neexistuje, každý správce je plný a nic z tohohle se
+// neprojeví — všechny funkce níž jsou pro plného správce prázdný krok.
+// Seznam sekcí MUSÍ sedět s api/_prava.js (SEKCE) a s tlačítky v obou nabídkách.
+const SEKCE_SPRAVCE = [['dashboard', 'Dashboard'], ['tymy', 'Týmy'], ['dochazka', 'Docházka'], ['plan-mmi', 'Plán MMI'],
+  ['kalendar', 'Kalendář'], ['provize', 'Provize'], ['pracovnici', 'Pracovníci'], ['ubytovani', 'Ubytování'],
+  ['dokumenty', 'Dokumenty'], ['smlouvy', 'Smlouvy'], ['faktury-archiv', 'Faktury'], ['zalohove-faktury', 'Zálohové faktury'],
+  ['faktury', 'Firmy'], ['zpravy', 'Zprávy'], ['chat', 'Chat'], ['oznameni', 'Oznámení'],
+  ['cekajici-registrace', 'Čekající registrace'], ['fotky', 'Fotky stavby'], ['pristupy', 'Přístupy'], ['odkazy', 'Odkazy'],
+  ['provize-pristup', 'Přístup/provize'], ['historie-uprav', 'Historie úprav'], ['denik-chyb', 'Deník chyb']]
+// Práva přihlášeného správce, nebo null = plný správce / není správce.
+function pravaSpravce() {
+  try {
+    const p = currentProfile
+    if (!p || String(p.role || '').trim().toLowerCase() !== 'admin') return null
+    const x = p.prava_spravce
+    return (x && typeof x === 'object' && !Array.isArray(x)) ? x : null
+  } catch (e) { return null }
+}
+function jeOmezenySpravce() { return !!pravaSpravce() }
+function jePlnySpravce() { try { return !!currentProfile && String(currentProfile.role || '').trim().toLowerCase() === 'admin' && !pravaSpravce() } catch (e) { return false } }
+function pravoSekce(id) { const p = pravaSpravce(); if (!p) return 'u'; return p[id] === 'u' ? 'u' : (p[id] === 'c' ? 'c' : '') }
+function smiVidetSekci(id) { return pravoSekce(id) !== '' }
+function smiUpravitSekci(id) { return pravoSekce(id) === 'u' }
+function smiUpravitNekterou(sekce) { return (sekce || []).some(smiUpravitSekci) }
+function prvniPovolenaSekce() { const s = SEKCE_SPRAVCE.find(x => smiVidetSekci(x[0])); return s ? s[0] : '' }
+
+// Co ve které sekci omezený správce NEVIDÍ, řeší jeden list stylů: tlačítka v obou
+// nabídkách, kousky nástěnky, které patří jiným sekcím, a peníze v kartě člověka. Styl
+// přežije každé překreslení; pro plného správce se celý odstraní.
+const PRAVA_NASTENKA = { 'dash-pending-registrations': 'cekajici-registrace', 'dash-odebrani-pristupu': 'pristupy', 'dash-mmi-presuny': 'plan-mmi',
+  'dash-sazby-nula': 'provize', 'doc-alerts-card': 'dokumenty', 'dash-chat-alerts': 'chat', 'dash-unclosed-shifts': 'dochazka' }
+function pravaNaObrazovku() {
+  try {
+    let st = document.getElementById('prava-spravce-styl')
+    if (!jeOmezenySpravce()) { if (st) st.remove(); document.body.classList.remove('spravce-omezeny'); return }
+    document.body.classList.add('spravce-omezeny')
+    const pravidla = []
+    for (const [id, nazev] of SEKCE_SPRAVCE) {
+      if (!smiVidetSekci(id)) pravidla.push(`.sb-a[onclick*="sv('${id}'"]{display:none!important}`, `#v-${id}{display:none!important}`)
+      else if (!smiUpravitSekci(id)) pravidla.push(`#v-${id}::before{content:"🔒 ${nazev} — máte jen k prohlížení, změny se neuloží";display:block;margin:0 0 12px;padding:9px 13px;border-radius:9px;background:#f4efe6;border:1px solid #e0d6c6;color:#6b6157;font-size:13px;font-weight:600}`)
+    }
+    for (const id of Object.keys(PRAVA_NASTENKA)) if (!smiVidetSekci(PRAVA_NASTENKA[id])) pravidla.push(`#${id}{display:none!important}`)
+    // Karta člověka: peníze jen s Provizemi, faktura jen s Fakturami.
+    if (!smiUpravitSekci('provize')) pravidla.push(`.wd-tab[onclick*="wdTab('finance'"],#wdt-finance,.prava-penize{display:none!important}`)
+    if (!st) { st = document.createElement('style'); st.id = 'prava-spravce-styl'; document.head.appendChild(st) }
+    if (st.textContent !== pravidla.join('\n')) st.textContent = pravidla.join('\n')
+    // Otevřená sekce, kterou už vidět nesmí → první povolená.
+    const otevrena = document.querySelector('.view.on')
+    const idOtevrene = otevrena ? otevrena.id.replace(/^v-/, '') : ''
+    if (idOtevrene && !smiVidetSekci(idOtevrene)) { const prvni = prvniPovolenaSekce(); if (prvni) sv(prvni, document.querySelector(`.sb-a[onclick*="sv('${prvni}'"]`)) }
+  } catch (e) { console.warn('[práva správce] obrazovka:', e && e.message) }
+}
+
+// ZÁPISY. Každý zápis do databáze a úložiště jde přes _sbFetch — tam se omezenému správci
+// zastaví všechno, na co nemá „upravuje". Tabulka patří jedné nebo víc sekcím; stačí
+// právo v jedné z nich. Neznámá tabulka se omezenému správci nezapíše (nová tabulka sem
+// musí přibýt). '*' = smí každý správce (deník, vlastní stopy, odkliknutá upozornění).
+const PRAVA_TABULKY = {
+  attendance: ['dochazka'], weekly_hour_sheets: ['dochazka'], puntiky: ['dochazka'], poznamky_dne: ['dochazka'],
+  teams: ['tymy'], subteams: ['tymy'], team_assignments: ['tymy', 'pracovnici'],
+  skupinky: ['tymy', 'ubytovani'], skupinky_lide: ['tymy', 'ubytovani'], skupinky_presuny: ['tymy', 'ubytovani'], ubytovani_kody: ['ubytovani'],
+  companies: ['faktury'], plan_mmi: ['plan-mmi'], vacations: ['kalendar', 'pracovnici'],
+  worker_commissions: ['provize'], provize_payments: ['provize', 'faktury-archiv'], provize_platby_firem: ['provize'], worker_rate_history: ['provize'], financials: ['provize'],
+  provize_access: ['provize-pristup'], export_access: ['provize-pristup'],
+  documents: ['dokumenty', 'pracovnici'], contracts: ['smlouvy'],
+  worker_invoices: ['faktury-archiv'], faktury_prijemci: ['faktury-archiv'], faktury_odeslane: ['faktury-archiv'], zalohove_faktury: ['zalohove-faktury'],
+  client_links: ['odkazy'], client_link_teams: ['odkazy'], client_link_weeks: ['odkazy'], client_link_workers: ['odkazy'],
+  notifications: ['zpravy', 'chat', 'dokumenty', 'smlouvy', 'pracovnici'], chat_messages: ['chat'], announcements: ['oznameni'], site_photos: ['fotky'],
+  chyby_appky: '*', login_history: '*', doc_alert_dismissals: '*', souhlasy: '*', oznameni_precteno: '*' }
+const PRAVA_USCHOVNY = { documents: ['dokumenty', 'pracovnici', 'faktury-archiv', 'zalohove-faktury'], contracts: ['smlouvy', 'dochazka'], avatars: ['pracovnici'], 'site-photos': ['fotky'] }
+const PRAVA_FUNKCE = { faktury_rezervovat: ['faktury-archiv'], faktury_potvrdit: ['faktury-archiv'], faktury_uvolnit: ['faktury-archiv'] }
+// Sloupce profilu člověka: kdo smí co. Peníze jen Provize (majitel 30. 11.: kdo má jen
+// Docházku, „nesmí přepsat hodinovku a podobné věci"), zbytek podle sekce, kde se mění.
+function pravaSloupceProfilu(sloupec) {
+  if (/^(hourly_rate|provize|commission|sazba|eur_czk_rate)/.test(sloupec)) return ['provize']
+  if (/^(prava_spravce|role)$/.test(sloupec)) return []
+  if (/^(team_id|subteam_id)$/.test(sloupec)) return ['tymy', 'pracovnici']
+  if (/^(is_active|registration_status|pristup_odebran|odebrani_pristupu)/.test(sloupec)) return ['pristupy', 'cekajici-registrace', 'pracovnici']
+  if (/^(rezim_prestavky|ve_vykazu)/.test(sloupec)) return ['dochazka', 'pracovnici']
+  if (/^(accommodation_|ubytovani)/.test(sloupec)) return ['ubytovani', 'pracovnici']
+  if (/^turnus/.test(sloupec)) return ['kalendar', 'pracovnici']
+  if (/^invoice_/.test(sloupec)) return ['faktury-archiv', 'pracovnici']
+  return ['pracovnici']
+}
+// Vrací větu, proč zápis nejde, nebo '' když jít smí.
+function pravaZakazZapisu(url, metoda, telo) {
+  try {
+    if (!jeOmezenySpravce()) return ''
+    const m = String(metoda || 'GET').toUpperCase()
+    if (m === 'GET' || m === 'HEAD' || m === 'OPTIONS') return ''
+    let u
+    try { u = new URL(url) } catch (e) { return '' }
+    const NE = 'Tuhle změnu nemáte povolenou — sekci máte jen k prohlížení.'
+    let c = /\/rest\/v1\/rpc\/([\w-]+)/.exec(u.pathname)
+    if (c) { const s = PRAVA_FUNKCE[c[1]]; return !s || smiUpravitNekterou(s) ? '' : NE }
+    c = /\/storage\/v1\/object\/(?:public\/|sign\/|upload\/sign\/|move|copy)?([\w-]+)/.exec(u.pathname)
+    if (c) { const s = PRAVA_USCHOVNY[c[1]]; return s && smiUpravitNekterou(s) ? '' : NE }
+    c = /\/rest\/v1\/([\w-]+)/.exec(u.pathname)
+    if (!c) return ''
+    const tab = c[1]
+    if (tab === 'profiles') {
+      // Vlastní řádek (stopa, že je správce v appce, jeho kód) smí vždy.
+      const ja = currentUser && currentUser.id
+      if (ja && u.searchParams.get('id') === 'eq.' + ja && m === 'PATCH') return ''
+      if (m === 'DELETE') return smiUpravitNekterou(['pracovnici', 'cekajici-registrace']) ? '' : NE
+      let radky = []
+      try { const j = JSON.parse(typeof telo === 'string' ? telo : '{}'); radky = Array.isArray(j) ? j : [j] } catch (e) { return NE }
+      for (const r of radky) for (const sl of Object.keys(r || {})) { if (sl === 'id') continue; if (!smiUpravitNekterou(pravaSloupceProfilu(sl))) return NE }
+      return ''
+    }
+    const s = PRAVA_TABULKY[tab]
+    if (s === '*') return ''
+    return s && smiUpravitNekterou(s) ? '' : NE
+  } catch (e) { console.warn('[práva správce] zápis:', e && e.message); return '' }
+}
+let _pravaHlaskaKdy = 0
+function pravaOhlasZakaz(veta) { if (Date.now() - _pravaHlaskaKdy > 3000) { _pravaHlaskaKdy = Date.now(); try { showToast('🔒 ' + veta) } catch (e) { console.warn('[práva správce]', veta) } } }
+// Funkce na serveru (/api/…), které mění data: stejná pravidla jako u tabulek.
+const PRAVA_API = { '/api/odeslat-fakturu': ['faktury-archiv'], '/api/admin-update-worker': ['pristupy', 'provize-pristup'], '/api/admin-novy-spravce': [] }
+function pravaZakazApi(url, metoda) {
+  try {
+    if (!jeOmezenySpravce() || String(metoda || 'GET').toUpperCase() === 'GET') return ''
+    const cesta = new URL(String(url), location.href).pathname
+    const s = PRAVA_API[cesta]
+    return !s || smiUpravitNekterou(s) ? '' : 'Tuhle akci nemáte povolenou.'
+  } catch (e) { return '' }
+}
+// Karta člověka: bez práva „Pracovníci — upravuje" je jen ke čtení (kontakt vidět je,
+// nic nejde přepsat); peníze jsou schované stylem výš.
+function pravaVKartePracovnika() {
+  try {
+    const karta = document.getElementById('wdt-profil')
+    const sazba = document.getElementById('wd-rate')
+    if (sazba && sazba.parentElement) sazba.parentElement.classList.add('prava-penize')
+    if (!karta) return
+    const jenCist = jeOmezenySpravce() && !smiUpravitSekci('pracovnici')
+    for (const el of karta.querySelectorAll('input, select, textarea')) {
+      if (jenCist) { if (!el.disabled) { el.disabled = true; el.dataset.pravaZamceno = '1' } }
+      else if (el.dataset.pravaZamceno) { el.disabled = false; delete el.dataset.pravaZamceno }
+    }
+    for (const b of karta.querySelectorAll('button[onclick*="save"], button[onclick*="uloz"], button[onclick*="Uloz"], button[onclick*="toggle"], button[onclick*="archivuj"], button[onclick*="delete"], button[onclick*="Smaz"]')) {
+      if (jenCist) { if (b.style.display !== 'none') { b.dataset.pravaSkryto = b.style.display || ' '; b.style.display = 'none' } }
+      else if (b.dataset.pravaSkryto) { b.style.display = b.dataset.pravaSkryto.trim(); delete b.dataset.pravaSkryto }
+    }
+  } catch (e) { console.warn('[práva správce] karta:', e && e.message) }
+}
+
 function loadAdminViewData(name) {
+  if (!smiVidetSekci(name)) return      // omezený správce: sekci, kterou nevidí, appka ani nenačítá
   if(name === 'zpravy') { loadNotifWorkers(); loadNotifHistory() }
   if(name === 'pristupy') { loadAccess() }
   if(name === 'historie-uprav') { nactiHistoriiUprav() }
@@ -37065,6 +37395,7 @@ function obnovPosledniSekci() {
   try { name = localStorage.getItem(POSLEDNI_SEKCE) || '' } catch (e) {}
   if (!name || name === 'dashboard') return
   if (!document.getElementById('v-' + name)) return
+  if (!smiVidetSekci(name)) return
   // Najdi v nabídce tlačítko té sekce, ať se podbarví to správné.
   const navEl = [...document.querySelectorAll('.sb-a')]
     .find(a => (a.getAttribute('onclick') || '').includes(`sv('${name}'`))
@@ -37072,6 +37403,12 @@ function obnovPosledniSekci() {
 }
 
 function sv(name, navEl) {
+  // Práva správců (30. 11. 2026): sekci, kterou omezený správce nevidí, neotevře žádná cesta.
+  if (!smiVidetSekci(name)) {
+    const prvni = prvniPovolenaSekce()
+    if (!prvni || prvni === name) return
+    name = prvni; navEl = document.querySelector(`.sb-a[onclick*="sv('${prvni}'"]`)
+  }
   try { localStorage.setItem(POSLEDNI_SEKCE, name) } catch (e) {}
   // Při každém přepnutí stránky znovu rozmaž dlaždice na dashboardu (soukromí)
   if (typeof reblurStats === 'function') reblurStats()
@@ -39123,16 +39460,23 @@ async function pingPresence(userId) {
     // S heartbeatem se rovnou vrací stav přístupu (jen když sloupce z migrace existují):
     // viz odebraniPristupuZHeartbeatu.
     const sPristupem = !!currentUser && currentUser.id === userId && !!currentProfile && ('pristup_odebran_na_zadost_at' in currentProfile)
+    // Práva správce (30. 11. 2026): přijdou zpátky se stejným zápisem, jen když sloupec existuje.
+    const sPravy = !!currentUser && currentUser.id === userId && !!currentProfile && currentProfile.role === 'admin' && ('prava_spravce' in currentProfile)
     const odeslano = Date.now()
     const { data, error } = await sb.from('profiles')
       .update({ last_seen_at: new Date().toISOString() })
       .eq('id', userId)
-      .select(sPristupem ? 'id, last_seen_at, is_active, odebrani_pristupu_zadost_at, pristup_odebran_na_zadost_at' : 'id, last_seen_at')
+      .select((sPristupem ? 'id, last_seen_at, is_active, odebrani_pristupu_zadost_at, pristup_odebran_na_zadost_at' : 'id, last_seen_at') + (sPravy ? ', prava_spravce' : ''))
     if (error) { console.warn('[heartbeat] zápis selhal:', error.message); heartbeatDoDeniku('chyba', error); return }
     if (!data || !data.length) { console.warn('[heartbeat] UPDATE neovlivnil žádný řádek (RLS?) pro', userId); heartbeatDoDeniku('nic', null) }
     else {
       _heartbeatSelhani = 0; console.log('[heartbeat] last_seen_at zapsáno:', data[0].last_seen_at)
       if (sPristupem) try { odebraniPristupuZHeartbeatu(userId, data[0], odeslano) } catch (x) { console.warn('[heartbeat] stav přístupu:', x && x.message) }
+      // Plný správce mezitím změnil práva → nabídka a sekce se srovnají bez nového přihlášení.
+      if (sPravy && currentProfile && currentUser && currentUser.id === userId && JSON.stringify(data[0].prava_spravce || null) !== JSON.stringify(currentProfile.prava_spravce || null)) {
+        currentProfile.prava_spravce = data[0].prava_spravce || null
+        try { pravaNaObrazovku() } catch (x) { console.warn('[heartbeat] práva správce:', x && x.message) }
+      }
     }
   } catch(e) { console.warn('[heartbeat] výjimka:', e); heartbeatDoDeniku('vyjimka', e) }
 }
@@ -51478,6 +51822,8 @@ async function openWorkerModal(id) {
   loadWdContracts(id)
   loadWorkerAccommodation(w)
   loadWorkerInvoiceCustomer(w)
+  pravaVKartePracovnika()
+  setTimeout(pravaVKartePracovnika, 800)     // pole, která se dokreslí po načtení
 }
 
 function closeWorkerModal() {

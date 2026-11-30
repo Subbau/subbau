@@ -20,6 +20,7 @@ const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
 // serveru (Supabase neodpoví, odmítne změnu), zapíše se to — správce v appce
 // uvidí jen „nepodařilo se", deník řekne proč. Nikdy ne e-mail ani heslo.
 const { zapisChybuServeru, kodZTela } = require('./_denik.js');
+const { overSpravce, smi } = require('./_prava.js');
 
 // Brzda proti hrubému útoku / omylem opakovanému bušení do endpointu.
 // Paměť žije jen po dobu běhu instance funkce, ale i tak dá rozumnou ochranu.
@@ -130,6 +131,21 @@ module.exports = async function handler(req, res) {
   } catch (e) {
     await zapisChybuServeru('admin-update-worker', 'Kontrola role správce spadla (' + ((e && e.name) || 'chyba') + ')',
       { krok: 'role', kod: (e && e.name) || undefined, ucet: callerId });
+    res.status(502).json({ ok: false, error: 'role_check_failed' });
+    return;
+  }
+
+  // 2b) Omezený správce (práva po sekcích, 30. 11. 2026) smí měnit přihlášení pracovníků
+  // jen s právem „upravuje" v Přístupech nebo v Přístup/provize. Bez migrace práv je
+  // každý správce plný — jako dosud.
+  try {
+    const kdoPrava = await overSpravce(req, serviceKey);
+    if (kdoPrava.ok && !smi(kdoPrava, 'pristupy', 'u') && !smi(kdoPrava, 'provize-pristup', 'u')) {
+      res.status(403).json({ ok: false, error: 'forbidden' });
+      return;
+    }
+    if (!kdoPrava.ok && kdoPrava.stav === 403) { res.status(403).json({ ok: false, error: 'forbidden' }); return; }
+  } catch (e) {
     res.status(502).json({ ok: false, error: 'role_check_failed' });
     return;
   }
