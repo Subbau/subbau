@@ -9912,7 +9912,8 @@ async function mfaPlatne() {
   const { data: aal, error } = await sb.auth.mfa.getAuthenticatorAssuranceLevel()
   if (error) throw error
   if (!aal || aal.currentLevel !== 'aal2') return false
-  const kod = ((aal.currentAuthenticationMethods || []).filter(m => m.method === 'totp').map(m => Number(m.timestamp)).sort((a, b) => b - a)[0]) || 0
+  const sek = t => (typeof t === 'number' ? t : (Number(t) || (Date.parse(t) / 1000) || 0))      // sekundy; text s datem pro jistotu taky
+  const kod = ((aal.currentAuthenticationMethods || []).filter(m => m.method === 'totp').map(m => sek(m.timestamp)).sort((a, b) => b - a)[0]) || 0
   if (!kod) return false
   let iat = 0
   try { const { data: rel } = await sb.auth.getSession(); const t = rel && rel.session && rel.session.access_token; iat = Number(JSON.parse(atob(t.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).iat) || 0 } catch (e) { iat = 0 }
@@ -12406,6 +12407,9 @@ async function spravceUloz() {
   const rekni = t => { chyba.textContent = t; chyba.style.display = 'block' }
   chyba.style.display = 'none'
   const id = ov.dataset.id || '', prava = spravcePravaZOkna()
+  // Vypnutý správce: práva měnit až po zapnutí přístupu — jinak by se „plný" vypnutý účet
+  // do správy dostal (vypnutí hlídá appka jen u omezených; audit 30. 11.).
+  { const a = id ? _spravci.find(x => x.id === id) : null; if (a && a.is_active === false) { rekni('Tenhle správce má vypnutý přístup. Nejdřív ho zapněte, pak měňte práva.'); return } }
   if (prava && !Object.keys(prava).length) { rekni('Vyberte aspoň jednu sekci, kterou správce uvidí — nebo zaškrtněte „Plný správce".'); return }
   if (prava === null && !confirm('Plný správce vidí a smí úplně všechno, včetně Provizí a zakládání dalších správců. Opravdu?')) return
   _spravceUklada = true; tl.disabled = true

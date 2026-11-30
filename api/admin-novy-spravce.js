@@ -96,9 +96,12 @@ module.exports = async function handler(req, res) {
         await zapisChybuServeru('admin-novy-spravce', 'Seznam ověření správce má nečekaný tvar', { krok: 'mfa-seznam', ucet: kdo.id });
         res.status(502).json({ ok: false, error: 'factors_failed' }); return;
       }
+      if (faktory.some((x) => !x || !jeUuid(x.id))) {
+        await zapisChybuServeru('admin-novy-spravce', 'Seznam ověření správce obsahuje neplatnou položku', { krok: 'mfa-seznam', ucet: kdo.id });
+        res.status(502).json({ ok: false, error: 'factors_failed' }); return;
+      }
       let smazano = 0;
       for (const x of faktory) {
-        if (!x || !jeUuid(x.id)) continue;
         const d = await fetch(`${P.SUPABASE_URL}/auth/v1/admin/users/${encodeURIComponent(userId)}/factors/${encodeURIComponent(x.id)}`, { method: 'DELETE', headers: hl, signal: AbortSignal.timeout(8000) });
         if (!d.ok) {
           await zapisChybuServeru('admin-novy-spravce', 'Ověření správce se nesmazalo (HTTP ' + d.status + ')', { krok: 'mfa-smazat', stav: d.status, ucet: kdo.id });

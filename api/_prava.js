@@ -41,7 +41,9 @@ function mfaOvereno(token) {
   try {
     const p = JSON.parse(Buffer.from(String(token).split('.')[1], 'base64url').toString('utf8'));
     if (p.aal !== 'aal2') return false;
-    const kod = Math.max(0, ...((Array.isArray(p.amr) ? p.amr : []).filter((m) => m && m.method === 'totp').map((m) => Number(m.timestamp) || 0)));
+    // Čas je v klíči číslo (sekundy); pro jistotu se přečte i text s datem.
+    const sek = (t) => (typeof t === 'number' ? t : (Number(t) || (Date.parse(t) / 1000) || 0));
+    const kod = Math.max(0, ...((Array.isArray(p.amr) ? p.amr : []).filter((m) => m && m.method === 'totp').map((m) => sek(m.timestamp))));
     const ted = Math.max(Date.now() / 1000, Number(p.iat) || 0);
     return kod > 0 && kod <= ted + 300 && ted - kod < MFA_PLATNOST_S;
   } catch (e) { return false; }
