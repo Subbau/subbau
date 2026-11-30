@@ -9030,6 +9030,9 @@ function showLogin(duvod) {
   ukonciPovinnouPolohu()
   // Okno s podmínkami patří přihlášenému — nesmí zůstat viset nad přihlášením (23. 11. 2026).
   { const so = document.getElementById('souhlas-overlay'); if (so) so.remove() }
+  // Okna správce (heslo, práva správců) taky — i s tím, co v nich bylo napsané (30. 11. 2026).
+  for (const idOkna of ['heslo-spravce-okno', 'spravce-okno']) { const o = document.getElementById(idOkna); if (o) o.remove() }
+  try { _hesloSpravceUklada = false } catch (e) { /* proměnná ještě není (showLogin před dočtením skriptu) */ }
   if (window.skryjBoot) window.skryjBoot()   // úvodní obrazovka pryč — víme, co ukázat
   document.getElementById('login').style.display = 'flex'
   document.getElementById('app').style.display = 'none'
@@ -11101,20 +11104,22 @@ function spravceZmenitHeslo() {
   ov.style.cssText = 'position:fixed;inset:0;z-index:10060;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;padding:16px'
   ov.innerHTML = `<div style="background:#fff;border-radius:14px;max-width:400px;width:100%;padding:22px;box-shadow:0 12px 40px rgba(0,0,0,.3)">
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px"><h3 style="margin:0;font-size:18px">Změnit heslo</h3>
-      <button type="button" onclick="document.getElementById('heslo-spravce-okno').remove()" style="border:none;background:none;font-size:22px;cursor:pointer;line-height:1">×</button></div>
+      <button type="button" onclick="spravceZavriHesloOkno()" style="border:none;background:none;font-size:22px;cursor:pointer;line-height:1">×</button></div>
     <div style="display:grid;gap:10px">
       <div><label style="font-size:12px;color:var(--text3)">Nové heslo (aspoň 8 znaků)</label><input id="hs-1" type="password" style="${pole}" autocomplete="new-password" autocapitalize="none" autocorrect="off" spellcheck="false"></div>
       <div><label style="font-size:12px;color:var(--text3)">Nové heslo znovu</label><input id="hs-2" type="password" style="${pole}" autocomplete="new-password" autocapitalize="none" autocorrect="off" spellcheck="false"></div>
     </div>
     <div id="hs-chyba" style="display:none;margin-top:12px;background:#f7e9e5;color:#9c3b22;border-radius:9px;padding:10px 12px;font-weight:700;font-size:13px"></div>
     <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:16px">
-      <button type="button" onclick="document.getElementById('heslo-spravce-okno').remove()" style="padding:11px 16px;border:1.5px solid var(--brd);border-radius:9px;background:#fff;font-weight:700;font-family:inherit;cursor:pointer">Zrušit</button>
+      <button type="button" onclick="spravceZavriHesloOkno()" style="padding:11px 16px;border:1.5px solid var(--brd);border-radius:9px;background:#fff;font-weight:700;font-family:inherit;cursor:pointer">Zrušit</button>
       <button type="button" id="hs-ulozit" onclick="spravceUlozHeslo()" style="padding:11px 18px;border:none;border-radius:9px;background:#9c3b22;color:#fff;font-weight:800;font-family:inherit;cursor:pointer">Uložit heslo</button>
     </div></div>`
   document.body.appendChild(ov)
   setTimeout(() => { try { document.getElementById('hs-1').focus() } catch (e) { console.warn('[heslo správce]', e && e.message) } }, 50)
 }
 let _hesloSpravceUklada = false
+// Během ukládání okno zavřít nejde — jinak by se heslo mohlo změnit po „Zrušit" a chyba by neměla kam.
+function spravceZavriHesloOkno() { if (_hesloSpravceUklada) return; const ov = document.getElementById('heslo-spravce-okno'); if (ov) ov.remove() }
 async function spravceUlozHeslo() {
   if (_hesloSpravceUklada) return
   const ov = document.getElementById('heslo-spravce-okno'); if (!ov) return
@@ -11123,7 +11128,7 @@ async function spravceUlozHeslo() {
   const rekni = t => { chyba.textContent = t; chyba.style.display = 'block' }
   chyba.style.display = 'none'
   if (!p1 || !p2) { rekni('Vyplňte obě pole.'); return }
-  if (p1.length < 8) { rekni('Heslo musí mít aspoň 8 znaků.'); return }
+  if ([...p1].length < 8) { rekni('Heslo musí mít aspoň 8 znaků.'); return }      // znaky, ne kódové jednotky (emoji = 1)
   if (p1 !== p2) { rekni('Hesla se neshodují.'); return }
   if (!SUPABASE_URL) { rekni('V ukázce se heslo nemění.'); return }
   _hesloSpravceUklada = true; tl.disabled = true; tl.textContent = 'Ukládám…'
@@ -11141,7 +11146,10 @@ async function spravceUlozHeslo() {
     }
     ov.remove()
     showToast('✅ Heslo změněno — příště se přihlásíte novým')
-  } catch (e) { rekni('Heslo se nezměnilo: ' + ((e && e.message) || e)) }
+  } catch (e) {
+    rekni('Heslo se nezměnilo: ' + ((e && e.message) || e))
+    try { denikChybZapis('heslo-nove', 'Nové heslo správce se neuložilo (výjimka ' + ((e && e.name) || 'chyba') + ')', { kod: (e && e.name) || undefined, misto: 'spravce' }) } catch (x) { console.warn('[deník chyb]', x) }
+  }
   finally { _hesloSpravceUklada = false; if (tl.isConnected) { tl.disabled = false; tl.textContent = 'Uložit heslo' } }
 }
 
