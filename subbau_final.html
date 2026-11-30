@@ -7865,9 +7865,15 @@ function _sbFetch(vstup, nastaveni) {
   // „upravuje", se zastaví tady — jako odmítnutí databází (403, kód 42501), takže ho
   // každé místo v appce zpracuje jako dosavadní „zápis nepovolen".
   try {
+    // Peníze (výplata dne, sazby) správce bez Provizí neposílá: z požadavku se vyjmou a zbytek
+    // (hodiny, kontakt) se uloží — formuláře je totiž posílají vždy, i když je nikdo neměnil.
+    if (typeof pravaBezPenez === 'function' && typeof vstup === 'string' && nastaveni && typeof nastaveni.body === 'string') {
+      const bez = pravaBezPenez(url, nastaveni.method, nastaveni.body)
+      if (bez) { vstup = url = bez.url; nastaveni = Object.assign({}, nastaveni, { body: bez.telo }) }
+    }
     const zakaz = typeof pravaZakazZapisu === 'function' ? pravaZakazZapisu(url, (nastaveni && nastaveni.method) || (vstup && vstup.method), nastaveni && nastaveni.body) : ''
     if (zakaz) {
-      pravaOhlasZakaz(zakaz)
+      if (zakaz.charAt(0) !== '~') pravaOhlasZakaz(zakaz)
       return Promise.resolve(new Response(JSON.stringify({ code: '42501', message: zakaz, details: null, hint: 'prava-spravce' }), { status: 403, headers: { 'Content-Type': 'application/json' } }))
     }
   } catch (e) { console.warn('[práva správce]', e && e.message) }
@@ -14538,6 +14544,7 @@ function closeVacationAlert(ids) {
 let _vacAlertNacitam = false
 async function loadVacationAlerts() {
   if (!_jeAdminPrihlasen()) return
+  if (!smiVidetSekci('kalendar')) return      // práva správců: okno s nepřítomnostmi patří Kalendáři
   // Okno už na obrazovce visí — nepřekresluj ho adminovi pod rukama.
   if (document.getElementById('vac-alert-modal')) return
   // Souběžné načítání (dashboard + realtime) by jinak vytvořilo dvě okna.
@@ -36213,6 +36220,14 @@ function pravaNaObrazovku() {
   try {
     let st = document.getElementById('prava-spravce-styl')
     pravaVKartePracovnika()
+    // Seznam správců patří jen plnému správci — po změně práv za běhu hned pryč.
+    if (!jePlnySpravce()) { const ks = document.getElementById('spravci-karta'); if (ks) ks.style.display = 'none'; const os = document.getElementById('spravce-okno'); if (os) os.remove() }
+    // Úprava dne v docházce: výplata, den bez výplaty a bez provize jsou peníze (schová je styl níž).
+    for (const idP of ['edit-att-bez-vyplaty', 'edit-att-bez-provize', 'edit-att-castka']) {
+      const el = document.getElementById(idP); if (!el) continue
+      const blok = idP === 'edit-att-castka' ? (el.closest('.fg') && el.closest('.fg').parentElement) : (el.closest('label') || el.parentElement)
+      if (blok) { blok.classList.add('prava-penize'); if (idP === 'edit-att-bez-vyplaty' && blok.previousElementSibling && !blok.previousElementSibling.id) blok.previousElementSibling.classList.add('prava-penize') }
+    }
     // Nástěnka: tabulka dnešní docházky patří Docházce.
     { const dd = document.getElementById('dash-attendance'); const kd = dd && dd.closest('.card'); if (kd && !kd.id) kd.id = 'dash-dochazka-karta' }
     if (!jeOmezenySpravce()) { if (st) st.remove(); document.body.classList.remove('spravce-omezeny'); return }
@@ -36225,7 +36240,7 @@ function pravaNaObrazovku() {
     for (const id of Object.keys(PRAVA_NASTENKA)) if (!smiVidetSekci(PRAVA_NASTENKA[id])) pravidla.push(`#${id}{display:none!important}`)
     // Karta člověka: peníze jen s Provizemi; ostatní záložky jen tomu, kdo vidí jejich sekci
     // (kontakt v záložce Profil vidí každý, kdo kartu otevře).
-    if (!smiUpravitSekci('provize')) pravidla.push(`.prava-penize{display:none!important}`)
+    if (!smiVidetSekci('provize')) pravidla.push(`.prava-penize{display:none!important}`)
     for (const z of Object.keys(PRAVA_ZALOZKY_KARTY)) if (!smiVidetZalozkuKarty(z)) pravidla.push(`.wd-tab[onclick*="wdTab('${z}'"],#wdt-${z}{display:none!important}`)
     if (!st) { st = document.createElement('style'); st.id = 'prava-spravce-styl'; document.head.appendChild(st) }
     if (st.textContent !== pravidla.join('\n')) st.textContent = pravidla.join('\n')
@@ -36269,7 +36284,7 @@ function pravaSekceZnacky(klic) {
 const PRAVA_USCHOVNY = { documents: ['dokumenty', 'pracovnici', 'faktury-archiv', 'zalohove-faktury'], contracts: ['smlouvy', 'dochazka'], avatars: ['pracovnici'], 'site-photos': ['fotky'] }
 const PRAVA_FUNKCE = { faktury_rezervovat: ['faktury-archiv'], faktury_potvrdit: ['faktury-archiv'], faktury_uvolnit: ['faktury-archiv'],
   // plánované přesuny provádí databáze sama (hlídá si správce), výpis týdnů jen čte, bezpečnostní stopa je vlastní
-  skupinky_proved_presuny: '*', tymy_tydny_pdf: '*', zapis_bezpecnostni_udalost: '*', muj_bez_podpisu_vykazu: '*', muj_zapis_jen_gps: '*' }
+  skupinky_proved_presuny: ['tymy', 'ubytovani'], tymy_tydny_pdf: '*', zapis_bezpecnostni_udalost: '*', muj_bez_podpisu_vykazu: '*', muj_zapis_jen_gps: '*' }
 // Sloupce profilu člověka: kdo smí co. Peníze jen Provize (majitel 30. 11.: kdo má jen
 // Docházku, „nesmí přepsat hodinovku a podobné věci"), zbytek podle sekce, kde se mění.
 function pravaSloupceProfilu(sloupec) {
@@ -36283,7 +36298,41 @@ function pravaSloupceProfilu(sloupec) {
   if (/^invoice_/.test(sloupec)) return ['faktury-archiv', 'pracovnici']
   return ['pracovnici']
 }
-// Vrací větu, proč zápis nejde, nebo '' když jít smí.
+// Peníze v docházce dne (majitel 30. 11.: kdo má jen Docházku, upravuje hodiny, ale „nesmí
+// přepsat hodinovku a podobné věci"): ruční částka výplaty, den bez výplaty, den bez provize.
+function pravaJePenizeDochazky(sloupec) { return /^(vyplata_|bez_vyplaty|bez_provize)/.test(sloupec) }
+function pravaJePenizeProfilu(sloupec) { const s = pravaSloupceProfilu(sloupec); return s.length === 1 && s[0] === 'provize' }
+// Vrátí { url, telo } bez sloupců s penězi, nebo null, když není co vyjímat. Řádek, ve kterém
+// by nezbylo nic jiného, se nechá být — ten pak celý odmítne pravaZakazZapisu.
+function pravaBezPenez(url, metoda, telo) {
+  try {
+    if (!jeOmezenySpravce() || smiUpravitSekci('provize')) return null
+    const m = String(metoda || 'GET').toUpperCase()
+    if (m !== 'POST' && m !== 'PATCH') return null
+    const u = new URL(url)
+    const c = /\/rest\/v1\/([\w-]+)$/.exec(u.pathname)
+    const jePenize = c && c[1] === 'attendance' ? pravaJePenizeDochazky : (c && c[1] === 'profiles' ? pravaJePenizeProfilu : null)
+    if (!jePenize) return null
+    const j = JSON.parse(telo)
+    const radky = Array.isArray(j) ? j : [j]
+    let zmena = false
+    const vyjmute = new Set()
+    for (const r of radky) {
+      if (!r || typeof r !== 'object') return null
+      const penize = Object.keys(r).filter(jePenize)
+      if (!penize.length) continue
+      if (Object.keys(r).filter(k => k !== 'id' && !jePenize(k)).length === 0) return null      // jen peníze → odmítne se celé
+      for (const k of penize) { delete r[k]; vyjmute.add(k) }
+      zmena = true
+    }
+    if (!zmena) return null
+    // Knihovna u víc řádků posílá i seznam sloupců — vyjmuté v něm zůstat nesmí.
+    const sl = u.searchParams.get('columns')
+    if (sl) u.searchParams.set('columns', sl.split(',').filter(x => !vyjmute.has(x.replace(/"/g, ''))).join(','))
+    return { url: u.toString(), telo: JSON.stringify(Array.isArray(j) ? radky : radky[0]) }
+  } catch (e) { return null }
+}
+// Vrací větu, proč zápis nejde, nebo '' když jít smí. Věta začínající „~" = odmítnout potichu.
 function pravaZakazZapisu(url, metoda, telo) {
   try {
     if (!jeOmezenySpravce()) return ''
@@ -36293,7 +36342,8 @@ function pravaZakazZapisu(url, metoda, telo) {
     try { u = new URL(url) } catch (e) { return '' }
     const NE = 'Tuhle změnu nemáte povolenou — sekci máte jen k prohlížení.'
     let c = /\/rest\/v1\/rpc\/([\w-]+)/.exec(u.pathname)
-    if (c) { const s = PRAVA_FUNKCE[c[1]]; return s === '*' || (s && smiUpravitNekterou(s)) ? '' : NE }
+    // Plánované přesuny pouští appka sama při načtení — komu nepatří, tomu se potichu neprovedou.
+    if (c) { const s = PRAVA_FUNKCE[c[1]]; return s === '*' || (s && smiUpravitNekterou(s)) ? '' : (c[1] === 'skupinky_proved_presuny' ? '~' + NE : NE) }
     c = /\/storage\/v1\/object\/(?:public\/|sign\/|upload\/sign\/|move|copy)?([\w-]+)/.exec(u.pathname)
     if (c) { const s = PRAVA_USCHOVNY[c[1]]; return s && smiUpravitNekterou(s) ? '' : NE }
     c = /\/rest\/v1\/([\w-]+)/.exec(u.pathname)
@@ -36316,6 +36366,10 @@ function pravaZakazZapisu(url, metoda, telo) {
       if (!klice.length) return NE
       return klice.every(k => smiUpravitNekterou(pravaSekceZnacky(k))) ? '' : NE
     }
+    if (tab === 'attendance' && !smiUpravitSekci('provize') && (m === 'POST' || m === 'PATCH')) {
+      // Co z peněz zbylo po pravaBezPenez (řádek jen s penězi), bez Provizí neprojde.
+      try { const j = JSON.parse(typeof telo === 'string' ? telo : '{}'); if ((Array.isArray(j) ? j : [j]).some(r => Object.keys(r || {}).some(pravaJePenizeDochazky))) return NE } catch (e) { return NE }
+    }
     const s = PRAVA_TABULKY[tab]
     if (s === '*') return ''
     return s && smiUpravitNekterou(s) ? '' : NE
@@ -36333,14 +36387,14 @@ function pravaZakazApi(url, metoda) {
     return !s || smiUpravitNekterou(s) ? '' : 'Tuhle akci nemáte povolenou.'
   } catch (e) { return '' }
 }
-// Záložky karty člověka a sekce, které je smí vidět (stačí jedna). Finance jen s Provizemi
-// na „upravuje" — tam jsou sazby a peníze.
+// Záložky karty člověka a sekce, které je smí vidět (stačí jedna). Finance (sazby, peníze)
+// jen s Provizemi; měnit je smí jen „upravuje" — to hlídá kontrola zápisu.
 const PRAVA_ZALOZKY_KARTY = { dochazka: ['dochazka'], dokumenty: ['dokumenty', 'pracovnici'], smlouvy: ['smlouvy'], finance: ['provize'], dovolena: ['kalendar', 'pracovnici'], poznamky: ['pracovnici'] }
 function smiVidetZalozkuKarty(z) {
   if (!jeOmezenySpravce()) return true
   const s = PRAVA_ZALOZKY_KARTY[z]
   if (!s) return true
-  return z === 'finance' ? smiUpravitSekci('provize') : s.some(smiVidetSekci)
+  return s.some(smiVidetSekci)
 }
 // Karta člověka: bez práva „Pracovníci — upravuje" je jen ke čtení (kontakt vidět je,
 // nic nejde přepsat); peníze jsou schované stylem výš.
