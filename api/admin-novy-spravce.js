@@ -39,6 +39,18 @@ function zNasiStranky(req) {
   try { return new URL(odkud).host === host; } catch (e) { return false; }
 }
 
+// Účet založený v Auth, ke kterému se nepovedl profil, se smaže. Když ani to nejde,
+// zůstane účet bez profilu (nepřihlásí se do správy, e-mail je obsazený) — do deníku jde
+// zvlášť, ať se dá uklidit ručně v Supabase.
+async function uklidUcet(id, hl, kdo) {
+  try {
+    const r = await fetch(`${P.SUPABASE_URL}/auth/v1/admin/users/${encodeURIComponent(id)}`, { method: 'DELETE', headers: hl, signal: AbortSignal.timeout(8000) });
+    if (!r.ok) await zapisChybuServeru('admin-novy-spravce', 'Nepovedený účet správce se nepodařilo uklidit (HTTP ' + r.status + ') — zůstal v Auth bez profilu', { krok: 'uklid', stav: r.status, ucet: kdo });
+  } catch (e) {
+    await zapisChybuServeru('admin-novy-spravce', 'Úklid nepovedeného účtu správce spadl (' + ((e && e.name) || 'chyba') + ') — účet zůstal v Auth bez profilu', { krok: 'uklid', kod: (e && e.name) || undefined, ucet: kdo });
+  }
+}
+
 module.exports = async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
   if (req.method !== 'POST') { res.setHeader('Allow', 'POST'); res.status(405).json({ ok: false, error: 'method_not_allowed' }); return; }
@@ -115,14 +127,14 @@ module.exports = async function handler(req, res) {
     if (!p.ok) {
       const kod = kodZTela(await p.text().catch(() => ''));
       // Účet bez profilu by se nedal přihlásit ani smazat z appky — uklidit ho.
-      try { await fetch(`${P.SUPABASE_URL}/auth/v1/admin/users/${encodeURIComponent(novyId)}`, { method: 'DELETE', headers: hl, signal: AbortSignal.timeout(8000) }); } catch (e) { /* zůstane v Auth, deník to řekne */ }
+      await uklidUcet(novyId, hl, kdo.id);
       await zapisChybuServeru('admin-novy-spravce', 'Profil nového správce se nezaložil (HTTP ' + p.status + ')', { krok: 'profil', stav: p.status, kod: kod || undefined, ucet: kdo.id });
       res.status(/42703|PGRST204/.test(String(kod)) ? 409 : 502).json({ ok: false, error: /42703|PGRST204/.test(String(kod)) ? 'chybi_migrace' : 'profile_create_failed' });
       return;
     }
     res.status(200).json({ ok: true, id: novyId, plny: !prava });
   } catch (e) {
-    if (novyId) { try { await fetch(`${P.SUPABASE_URL}/auth/v1/admin/users/${encodeURIComponent(novyId)}`, { method: 'DELETE', headers: hl, signal: AbortSignal.timeout(8000) }); } catch (x) { /* viz výš */ } }
+    if (novyId) await uklidUcet(novyId, hl, kdo.id);
     await zapisChybuServeru('admin-novy-spravce', 'Založení správce spadlo cestou (' + ((e && e.name) || 'chyba') + ')', { krok: 'zalozit', kod: (e && e.name) || undefined, ucet: kdo.id });
     res.status(502).json({ ok: false, error: 'auth_create_failed' });
   }

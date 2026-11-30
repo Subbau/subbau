@@ -140,11 +140,16 @@ module.exports = async function handler(req, res) {
   // každý správce plný — jako dosud.
   try {
     const kdoPrava = await overSpravce(req, serviceKey);
-    if (kdoPrava.ok && !smi(kdoPrava, 'pristupy', 'u') && !smi(kdoPrava, 'provize-pristup', 'u')) {
+    // Práva se nepodařilo ověřit (síť, vypršelé přihlášení…) → NEPOKRAČOVAT. Dřív se
+    // odmítlo jen při 403 a jinak se pokračovalo ke změně (kontrola Codexem 30. 11. 2026).
+    if (!kdoPrava.ok) {
+      res.status(kdoPrava.stav === 401 || kdoPrava.stav === 403 ? kdoPrava.stav : 502).json({ ok: false, error: kdoPrava.chyba || 'role_check_failed' });
+      return;
+    }
+    if (!smi(kdoPrava, 'pristupy', 'u') && !smi(kdoPrava, 'provize-pristup', 'u')) {
       res.status(403).json({ ok: false, error: 'forbidden' });
       return;
     }
-    if (!kdoPrava.ok && kdoPrava.stav === 403) { res.status(403).json({ ok: false, error: 'forbidden' }); return; }
   } catch (e) {
     res.status(502).json({ ok: false, error: 'role_check_failed' });
     return;

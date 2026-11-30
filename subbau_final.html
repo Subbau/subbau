@@ -9981,6 +9981,8 @@ function playAdminBeep() {
 // upozorníme nejvýš jednou za 15 s — jinak by admin slyšel pípnutí dvakrát.
 let _posledniUpozorneniRegistrace = 0
 function upozorniNaRegistraci(jmeno) {
+  // Práva správců: kdo Čekající registrace nevidí, tomu se nová registrace (ani jméno) nehlásí.
+  if (typeof smiVidetSekci === 'function' && !smiVidetSekci('cekajici-registrace')) return
   const ted = Date.now()
   if (ted - _posledniUpozorneniRegistrace < 15000) return
   _posledniUpozorneniRegistrace = ted
@@ -11175,9 +11177,11 @@ async function spravceUloz() {
       const { data, error } = await sb.from('profiles').update({ prava_spravce: prava }).eq('id', id).eq('role', 'admin').select('id, prava_spravce')
       if (error) { rekni('Práva se neuložila: ' + error.message); return }
       // Databáze cizí zásah potichu vrátí — ověřit, že se opravdu zapsalo, co jsme chtěli.
-      if (!data || !data.length || JSON.stringify(data[0].prava_spravce || null) !== JSON.stringify(prava)) { rekni('Práva se neuložila — databáze změnu nepřijala.'); return }
+      const srovnej = x => (x && typeof x === 'object') ? JSON.stringify(Object.keys(x).sort().map(k => [k, x[k]])) : 'null'      // jsonb vrací klíče ve vlastním pořadí
+      if (!data || !data.length || srovnej(data[0].prava_spravce) !== srovnej(prava)) { rekni('Práva se neuložila — databáze změnu nepřijala.'); return }
       showToast('✅ Práva uložena — projeví se do pár minut nebo po novém přihlášení')
     } else {
+      if (!SUPABASE_URL) { rekni('V ukázce se správci nezakládají.'); return }
       const jmeno = ov.querySelector('#spr-jmeno').value.trim(), email = ov.querySelector('#spr-email').value.trim(), heslo = ov.querySelector('#spr-heslo').value
       if (jmeno.length < 2) { rekni('Napište jméno.'); return }
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { rekni('Napište platný e-mail.'); return }
@@ -36204,10 +36208,13 @@ function prvniPovolenaSekce() { const s = SEKCE_SPRAVCE.find(x => smiVidetSekci(
 // nabídkách, kousky nástěnky, které patří jiným sekcím, a peníze v kartě člověka. Styl
 // přežije každé překreslení; pro plného správce se celý odstraní.
 const PRAVA_NASTENKA = { 'dash-pending-registrations': 'cekajici-registrace', 'dash-odebrani-pristupu': 'pristupy', 'dash-mmi-presuny': 'plan-mmi',
-  'dash-sazby-nula': 'provize', 'doc-alerts-card': 'dokumenty', 'dash-chat-alerts': 'chat', 'dash-unclosed-shifts': 'dochazka' }
+  'dash-sazby-nula': 'provize', 'doc-alerts-card': 'dokumenty', 'dash-chat-alerts': 'chat', 'dash-unclosed-shifts': 'dochazka', 'dash-dochazka-karta': 'dochazka' }
 function pravaNaObrazovku() {
   try {
     let st = document.getElementById('prava-spravce-styl')
+    pravaVKartePracovnika()
+    // Nástěnka: tabulka dnešní docházky patří Docházce.
+    { const dd = document.getElementById('dash-attendance'); const kd = dd && dd.closest('.card'); if (kd && !kd.id) kd.id = 'dash-dochazka-karta' }
     if (!jeOmezenySpravce()) { if (st) st.remove(); document.body.classList.remove('spravce-omezeny'); return }
     document.body.classList.add('spravce-omezeny')
     const pravidla = []
@@ -36216,8 +36223,10 @@ function pravaNaObrazovku() {
       else if (!smiUpravitSekci(id)) pravidla.push(`#v-${id}::before{content:"🔒 ${nazev} — máte jen k prohlížení, změny se neuloží";display:block;margin:0 0 12px;padding:9px 13px;border-radius:9px;background:#f4efe6;border:1px solid #e0d6c6;color:#6b6157;font-size:13px;font-weight:600}`)
     }
     for (const id of Object.keys(PRAVA_NASTENKA)) if (!smiVidetSekci(PRAVA_NASTENKA[id])) pravidla.push(`#${id}{display:none!important}`)
-    // Karta člověka: peníze jen s Provizemi, faktura jen s Fakturami.
-    if (!smiUpravitSekci('provize')) pravidla.push(`.wd-tab[onclick*="wdTab('finance'"],#wdt-finance,.prava-penize{display:none!important}`)
+    // Karta člověka: peníze jen s Provizemi; ostatní záložky jen tomu, kdo vidí jejich sekci
+    // (kontakt v záložce Profil vidí každý, kdo kartu otevře).
+    if (!smiUpravitSekci('provize')) pravidla.push(`.prava-penize{display:none!important}`)
+    for (const z of Object.keys(PRAVA_ZALOZKY_KARTY)) if (!smiVidetZalozkuKarty(z)) pravidla.push(`.wd-tab[onclick*="wdTab('${z}'"],#wdt-${z}{display:none!important}`)
     if (!st) { st = document.createElement('style'); st.id = 'prava-spravce-styl'; document.head.appendChild(st) }
     if (st.textContent !== pravidla.join('\n')) st.textContent = pravidla.join('\n')
     // Otevřená sekce, kterou už vidět nesmí → první povolená.
@@ -36242,9 +36251,25 @@ const PRAVA_TABULKY = {
   worker_invoices: ['faktury-archiv'], faktury_prijemci: ['faktury-archiv'], faktury_odeslane: ['faktury-archiv'], zalohove_faktury: ['zalohove-faktury'],
   client_links: ['odkazy'], client_link_teams: ['odkazy'], client_link_weeks: ['odkazy'], client_link_workers: ['odkazy'],
   notifications: ['zpravy', 'chat', 'dokumenty', 'smlouvy', 'pracovnici'], chat_messages: ['chat'], announcements: ['oznameni'], site_photos: ['fotky'],
-  chyby_appky: '*', login_history: '*', doc_alert_dismissals: '*', souhlasy: '*', oznameni_precteno: '*' }
+  chyby_appky: '*', login_history: '*', souhlasy: '*', oznameni_precteno: '*' }
+// Sdílená tabulka značek (doc_alert_dismissals): komu patří, se pozná podle začátku klíče.
+function pravaSekceZnacky(klic) {
+  const k = String(klic || '').replace(/^(eq|like|ilike)\./, '').replace(/^\(?"?/, '')
+  if (/^preg\|/.test(k)) return ['cekajici-registrace']
+  if (/^fakt-/.test(k)) return ['faktury-archiv']
+  if (/^mmi\|/.test(k)) return ['plan-mmi']
+  if (/^sazba0\|/.test(k)) return ['provize']
+  if (/^vac\|/.test(k)) return ['kalendar']
+  if (/^chat\|/.test(k)) return ['chat']
+  if (/^long\|/.test(k)) return ['dochazka']
+  if (/^upominka-doklady\|/.test(k)) return ['dokumenty', 'pracovnici']
+  if (/^[0-9a-f_]{8}-[0-9a-f_]{4}-/.test(k)) return ['dokumenty', 'pracovnici']      // upozornění na doklady (klíč začíná id pracovníka)
+  return []
+}
 const PRAVA_USCHOVNY = { documents: ['dokumenty', 'pracovnici', 'faktury-archiv', 'zalohove-faktury'], contracts: ['smlouvy', 'dochazka'], avatars: ['pracovnici'], 'site-photos': ['fotky'] }
-const PRAVA_FUNKCE = { faktury_rezervovat: ['faktury-archiv'], faktury_potvrdit: ['faktury-archiv'], faktury_uvolnit: ['faktury-archiv'] }
+const PRAVA_FUNKCE = { faktury_rezervovat: ['faktury-archiv'], faktury_potvrdit: ['faktury-archiv'], faktury_uvolnit: ['faktury-archiv'],
+  // plánované přesuny provádí databáze sama (hlídá si správce), výpis týdnů jen čte, bezpečnostní stopa je vlastní
+  skupinky_proved_presuny: '*', tymy_tydny_pdf: '*', zapis_bezpecnostni_udalost: '*', muj_bez_podpisu_vykazu: '*', muj_zapis_jen_gps: '*' }
 // Sloupce profilu člověka: kdo smí co. Peníze jen Provize (majitel 30. 11.: kdo má jen
 // Docházku, „nesmí přepsat hodinovku a podobné věci"), zbytek podle sekce, kde se mění.
 function pravaSloupceProfilu(sloupec) {
@@ -36268,7 +36293,7 @@ function pravaZakazZapisu(url, metoda, telo) {
     try { u = new URL(url) } catch (e) { return '' }
     const NE = 'Tuhle změnu nemáte povolenou — sekci máte jen k prohlížení.'
     let c = /\/rest\/v1\/rpc\/([\w-]+)/.exec(u.pathname)
-    if (c) { const s = PRAVA_FUNKCE[c[1]]; return !s || smiUpravitNekterou(s) ? '' : NE }
+    if (c) { const s = PRAVA_FUNKCE[c[1]]; return s === '*' || (s && smiUpravitNekterou(s)) ? '' : NE }
     c = /\/storage\/v1\/object\/(?:public\/|sign\/|upload\/sign\/|move|copy)?([\w-]+)/.exec(u.pathname)
     if (c) { const s = PRAVA_USCHOVNY[c[1]]; return s && smiUpravitNekterou(s) ? '' : NE }
     c = /\/rest\/v1\/([\w-]+)/.exec(u.pathname)
@@ -36284,10 +36309,17 @@ function pravaZakazZapisu(url, metoda, telo) {
       for (const r of radky) for (const sl of Object.keys(r || {})) { if (sl === 'id') continue; if (!smiUpravitNekterou(pravaSloupceProfilu(sl))) return NE }
       return ''
     }
+    if (tab === 'doc_alert_dismissals') {
+      const klice = []
+      if (m === 'DELETE' || m === 'PATCH') { const f = u.searchParams.get('dismiss_key') || ''; if (/^in\./.test(f)) klice.push(...f.replace(/^in\.\(|\)$/g, '').split(',')); else klice.push(f) }
+      else { try { const j = JSON.parse(typeof telo === 'string' ? telo : '{}'); for (const r of (Array.isArray(j) ? j : [j])) klice.push(r && r.dismiss_key) } catch (e) { return NE } }
+      if (!klice.length) return NE
+      return klice.every(k => smiUpravitNekterou(pravaSekceZnacky(k))) ? '' : NE
+    }
     const s = PRAVA_TABULKY[tab]
     if (s === '*') return ''
     return s && smiUpravitNekterou(s) ? '' : NE
-  } catch (e) { console.warn('[práva správce] zápis:', e && e.message); return '' }
+  } catch (e) { console.warn('[práva správce] zápis:', e && e.message); return 'Změnu se nepodařilo ověřit proti vašim právům.' }
 }
 let _pravaHlaskaKdy = 0
 function pravaOhlasZakaz(veta) { if (Date.now() - _pravaHlaskaKdy > 3000) { _pravaHlaskaKdy = Date.now(); try { showToast('🔒 ' + veta) } catch (e) { console.warn('[práva správce]', veta) } } }
@@ -36300,6 +36332,15 @@ function pravaZakazApi(url, metoda) {
     const s = PRAVA_API[cesta]
     return !s || smiUpravitNekterou(s) ? '' : 'Tuhle akci nemáte povolenou.'
   } catch (e) { return '' }
+}
+// Záložky karty člověka a sekce, které je smí vidět (stačí jedna). Finance jen s Provizemi
+// na „upravuje" — tam jsou sazby a peníze.
+const PRAVA_ZALOZKY_KARTY = { dochazka: ['dochazka'], dokumenty: ['dokumenty', 'pracovnici'], smlouvy: ['smlouvy'], finance: ['provize'], dovolena: ['kalendar', 'pracovnici'], poznamky: ['pracovnici'] }
+function smiVidetZalozkuKarty(z) {
+  if (!jeOmezenySpravce()) return true
+  const s = PRAVA_ZALOZKY_KARTY[z]
+  if (!s) return true
+  return z === 'finance' ? smiUpravitSekci('provize') : s.some(smiVidetSekci)
 }
 // Karta člověka: bez práva „Pracovníci — upravuje" je jen ke čtení (kontakt vidět je,
 // nic nejde přepsat); peníze jsou schované stylem výš.
@@ -38513,7 +38554,8 @@ async function pingPresence(userId) {
       _heartbeatSelhani = 0; console.log('[heartbeat] last_seen_at zapsáno:', data[0].last_seen_at)
       if (sPristupem) try { odebraniPristupuZHeartbeatu(userId, data[0], odeslano) } catch (x) { console.warn('[heartbeat] stav přístupu:', x && x.message) }
       // Plný správce mezitím změnil práva → nabídka a sekce se srovnají bez nového přihlášení.
-      if (sPravy && currentProfile && currentUser && currentUser.id === userId && JSON.stringify(data[0].prava_spravce || null) !== JSON.stringify(currentProfile.prava_spravce || null)) {
+      const stejne = x => (x && typeof x === 'object') ? JSON.stringify(Object.keys(x).sort().map(k => [k, x[k]])) : 'null'
+      if (sPravy && currentProfile && currentUser && currentUser.id === userId && stejne(data[0].prava_spravce) !== stejne(currentProfile.prava_spravce)) {
         currentProfile.prava_spravce = data[0].prava_spravce || null
         try { pravaNaObrazovku() } catch (x) { console.warn('[heartbeat] práva správce:', x && x.message) }
       }
@@ -50858,10 +50900,10 @@ async function openWorkerModal(id) {
   document.getElementById('worker-modal').style.display = 'flex'
   document.body.style.overflow = 'hidden'
 
-  loadWdDocs(id)
-  loadWdContracts(id)
+  if (smiVidetZalozkuKarty('dokumenty')) loadWdDocs(id)
+  if (smiVidetZalozkuKarty('smlouvy')) loadWdContracts(id)
   loadWorkerAccommodation(w)
-  loadWorkerInvoiceCustomer(w)
+  if (smiVidetZalozkuKarty('finance')) loadWorkerInvoiceCustomer(w)
   pravaVKartePracovnika()
   setTimeout(pravaVKartePracovnika, 800)     // pole, která se dokreslí po načtení
 }
@@ -51456,6 +51498,8 @@ async function vyberSefa(workerId) {
 }
 
 function wdTab(name, btn) {
+  // Práva správců: záložku, jejíž sekci správce nevidí, neotevře a nenačte.
+  if (!smiVidetZalozkuKarty(name)) { name = 'profil'; btn = document.querySelector(".wd-tab[onclick*=\"wdTab('profil'\"]") }
   document.querySelectorAll('.wdt').forEach(t=>t.classList.remove('on'))
   document.getElementById('wdt-'+name)?.classList.add('on')
   document.querySelectorAll('.wd-tab').forEach(t=>t.classList.remove('on'))
