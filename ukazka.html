@@ -12349,7 +12349,8 @@ async function nactiSpravce() {
   if (!karta || !seznam) return
   // Bez migrace sloupec prava_spravce v profilu není → karta se neukazuje a databáze se na něj neptá.
   if (!jePlnySpravce() || !currentProfile || !('prava_spravce' in currentProfile)) { karta.style.display = 'none'; return }
-  const { data, error } = await sb.from('profiles').select('id, full_name, email, is_active, prava_spravce, last_seen_at').eq('role', 'admin').order('full_name')
+  // Chráněné účty (1. 12. 2026): sloupec chraneny_ucet je až po migraci chranene-ucty — bez ní se nečte.
+  const { data, error } = await sb.from('profiles').select('id, full_name, email, is_active, prava_spravce, last_seen_at' + (currentProfile && ('chraneny_ucet' in currentProfile) ? ', chraneny_ucet' : '')).eq('role', 'admin').order('full_name')
   // Sloupec prava_spravce ještě není (migrace neproběhla) → karta se neukazuje vůbec.
   if (error) { karta.style.display = 'none'; if (!/42703|prava_spravce/.test(String(error.code) + ' ' + String(error.message))) console.warn('[správci] načtení:', error.message); return }
   // Ve výpisu je i vlastní řádek: když mi mezitím jiný správce práva omezil (nebo vzal roli),
@@ -12368,10 +12369,13 @@ async function nactiSpravce() {
       : '<span class="pill" style="background:#f4efe6;color:#6b6157">omezený · ' + kolik + ' z ' + SEKCE_SPRAVCE.length + ' sekcí</span>'
     const vypnuty = a.is_active === false ? ' <span class="pill" style="background:#f7e9e5;color:#9c3b22">přístup vypnutý</span>' : ''
     const ja1 = a.id === ja
+    // Chráněný účet (majitel 1. 12.: „tyhle dva účty nesmí nikdo, žádný správce, zrušit"): bez tlačítek.
+    const chr = a.chraneny_ucet === true
+    const chrStitek = chr ? ' <span class="pill" style="background:#eef0f6;color:#3b4a6b" title="Tento účet nemůže nikdo jiný omezit, vypnout ani smazat">🔒 chráněný účet</span>' : ''
     return `<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 16px;border-top:1px solid var(--brd)">
       <div style="min-width:180px;flex:1"><b>${escAttr(a.full_name || '—')}</b>${ja1 ? ' <span style="font-size:12px;color:var(--text3)">(to jste vy)</span>' : ''}<div style="font-size:12px;color:var(--text3)">${escAttr(a.email || '')}</div></div>
-      <div>${stitek}${vypnuty}</div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap">${ja1 ? '' : `
+      <div>${stitek}${chrStitek}${vypnuty}</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">${ja1 || chr ? '' : `
         <button type="button" style="${tl}" onclick="spravceOtevri('${jsStr(a.id)}')">Práva</button>
         ${prava ? `<button type="button" style="${tl}" onclick="spravceNoveHeslo('${jsStr(a.id)}')">Nové heslo</button>` : ''}
         <button type="button" style="${tl}" onclick="spravceVynulujOvereni('${jsStr(a.id)}')" title="Když správce přišel o telefon s aplikací pro ověření">Vynulovat ověření</button>
@@ -12385,7 +12389,7 @@ async function nactiSpravce() {
 function spravceOtevri(id) {
   if (!jePlnySpravce()) return
   const a = id ? _spravci.find(x => x.id === id) : null
-  if (id && !a) return
+  if (id && (!a || a.chraneny_ucet === true)) return
   const prava = a && a.prava_spravce && typeof a.prava_spravce === 'object' ? a.prava_spravce : null
   const plny = !!a && !prava
   const stare = document.getElementById('spravce-okno'); if (stare) stare.remove()
@@ -12480,7 +12484,7 @@ async function spravceUloz() {
 }
 async function spravceNoveHeslo(id) {
   if (!jePlnySpravce()) return
-  const a = _spravci.find(x => x.id === id); if (!a) return
+  const a = _spravci.find(x => x.id === id); if (!a || a.chraneny_ucet === true) return
   const heslo = prompt('Nové heslo pro ' + (a.full_name || a.email || 'správce') + ' (aspoň 8 znaků):') || ''
   if (!heslo) return
   if (heslo.length < 8) { showToast('⚠️ Heslo musí mít aspoň 8 znaků'); return }
@@ -12495,7 +12499,7 @@ async function spravceNoveHeslo(id) {
 // Správce přišel o telefon: smaže se jeho dvoufázové ověření, při dalším přihlášení si ho nastaví znovu.
 async function spravceVynulujOvereni(id) {
   if (!jePlnySpravce() || id === (currentUser && currentUser.id)) return
-  const a = _spravci.find(x => x.id === id); if (!a) return
+  const a = _spravci.find(x => x.id === id); if (!a || a.chraneny_ucet === true) return
   if (!confirm('Vynulovat dvoufázové ověření správci ' + (a.full_name || a.email || '') + '? Při dalším přihlášení si ho nastaví znovu (nový QR kód). Dělejte to jen, když přišel o telefon.')) return
   try {
     const { data: rel } = await sb.auth.getSession()
@@ -12507,7 +12511,7 @@ async function spravceVynulujOvereni(id) {
 }
 async function spravcePrepniPristup(id, zapnout) {
   if (!jePlnySpravce() || id === (currentUser && currentUser.id)) return
-  const a = _spravci.find(x => x.id === id); if (!a) return
+  const a = _spravci.find(x => x.id === id); if (!a || a.chraneny_ucet === true) return
   if (!zapnout && !confirm('Vypnout přístup správci ' + (a.full_name || '') + '? Do appky se pak nepřihlásí.')) return
   const { data, error } = await sb.from('profiles').update({ is_active: !!zapnout }).eq('id', id).eq('role', 'admin').select('id')
   if (error || !data || !data.length) { showToast('❌ Nepodařilo se uložit' + (error ? ': ' + error.message : '')); return }

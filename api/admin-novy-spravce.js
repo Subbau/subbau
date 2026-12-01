@@ -13,6 +13,7 @@
 // akce 'heslo':   { userId, heslo }                nové heslo OMEZENÉMU správci
 // akce 'mfa-reset': { userId }                       smaže dvoufázové ověření jinému správci (ztracený telefon)
 //                 (plnému správci heslo takhle změnit nejde — jen on sám)
+// Chráněnému účtu (profiles.chraneny_ucet, 1. 12. 2026) nejde ani heslo, ani vynulovat ověření.
 // Heslo ani e-mail se nikam nezapisují (deník dostane jen krok a kód chyby).
 // Vyžaduje supabase-migrace-prava-spravcu.sql; bez ní vrací chybi_migrace.
 // =====================================================================
@@ -78,13 +79,15 @@ module.exports = async function handler(req, res) {
     const userId = String(body.userId ?? '').trim();
     if (!jeUuid(userId) || userId.toLowerCase() === String(kdo.id).toLowerCase()) { res.status(400).json({ ok: false, error: 'missing_user_id' }); return; }
     try {
-      const r = await fetch(`${P.SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=role`, { headers: hl, signal: AbortSignal.timeout(8000) });
+      // select=* — sloupec chraneny_ucet existuje až po migraci chranene-ucty; bez ní by výběr padal.
+      const r = await fetch(`${P.SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=*`, { headers: hl, signal: AbortSignal.timeout(8000) });
       const radky = r.ok ? await r.json() : null;
       if (!radky) {
         await zapisChybuServeru('admin-novy-spravce', 'Kontrola správce před vynulováním ověření selhala (HTTP ' + r.status + ')', { krok: 'mfa-cil', stav: r.status, ucet: kdo.id });
         res.status(502).json({ ok: false, error: 'target_check_failed' }); return;
       }
       if (!radky.length || radky[0].role !== 'admin') { res.status(404).json({ ok: false, error: 'target_not_found' }); return; }
+      if (radky[0].chraneny_ucet === true) { res.status(403).json({ ok: false, error: 'chraneny_ucet' }); return; }
       const f = await fetch(`${P.SUPABASE_URL}/auth/v1/admin/users/${encodeURIComponent(userId)}/factors`, { headers: hl, signal: AbortSignal.timeout(8000) });
       if (!f.ok) {
         await zapisChybuServeru('admin-novy-spravce', 'Seznam ověření správce se nenačetl (HTTP ' + f.status + ')', { krok: 'mfa-seznam', stav: f.status, ucet: kdo.id });
@@ -123,11 +126,12 @@ module.exports = async function handler(req, res) {
     const userId = String(body.userId ?? '').trim();
     if (!jeUuid(userId) || userId.toLowerCase() === String(kdo.id).toLowerCase()) { res.status(400).json({ ok: false, error: 'missing_user_id' }); return; }
     try {
-      const r = await fetch(`${P.SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=role,prava_spravce`, { headers: hl, signal: AbortSignal.timeout(8000) });
+      const r = await fetch(`${P.SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=*`, { headers: hl, signal: AbortSignal.timeout(8000) });
       const radky = r.ok ? await r.json() : null;
       if (!radky) { res.status(502).json({ ok: false, error: 'target_check_failed' }); return; }
       if (!radky.length || radky[0].role !== 'admin') { res.status(404).json({ ok: false, error: 'target_not_found' }); return; }
       if (!radky[0].prava_spravce) { res.status(403).json({ ok: false, error: 'plnemu_spravci_nejde' }); return; }
+      if (radky[0].chraneny_ucet === true) { res.status(403).json({ ok: false, error: 'chraneny_ucet' }); return; }
       const u = await fetch(`${P.SUPABASE_URL}/auth/v1/admin/users/${encodeURIComponent(userId)}`, { method: 'PUT', headers: hl, body: JSON.stringify({ password: heslo }), signal: AbortSignal.timeout(8000) });
       if (!u.ok) {
         await zapisChybuServeru('admin-novy-spravce', 'Supabase nové heslo správci odmítl (HTTP ' + u.status + ')', { krok: 'heslo', stav: u.status, kod: kodZTela(await u.text().catch(() => '')) || undefined, ucet: kdo.id });
