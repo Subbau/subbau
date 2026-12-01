@@ -12352,6 +12352,12 @@ async function nactiSpravce() {
   const { data, error } = await sb.from('profiles').select('id, full_name, email, is_active, prava_spravce, last_seen_at').eq('role', 'admin').order('full_name')
   // Sloupec prava_spravce ještě není (migrace neproběhla) → karta se neukazuje vůbec.
   if (error) { karta.style.display = 'none'; if (!/42703|prava_spravce/.test(String(error.code) + ' ' + String(error.message))) console.warn('[správci] načtení:', error.message); return }
+  // Ve výpisu je i vlastní řádek: když mi mezitím jiný správce práva omezil (nebo vzal roli),
+  // platí to hned — sekce se zavře a seznam se neukáže (kontrola Codexem 1. 12.).
+  { const ja0 = (data || []).find(a => currentUser && a.id === currentUser.id)
+    if (!ja0) { karta.style.display = 'none'; return }
+    if (ja0.prava_spravce && currentProfile) { currentProfile.prava_spravce = ja0.prava_spravce; karta.style.display = 'none'; pravaNaObrazovku(); return }
+    if (!jePlnySpravce()) { karta.style.display = 'none'; return } }
   _spravci = data || []
   const ja = currentUser && currentUser.id
   const tl = 'padding:6px 11px;border:1px solid var(--brd);border-radius:7px;background:#fff;font-size:12px;font-weight:700;font-family:inherit;cursor:pointer'
@@ -37485,6 +37491,8 @@ function pravoSekce(id) { const p = pravaSpravce(); if (!p) return 'u'; return p
 function smiVidetSekci(id) { return pravoSekce(id) !== '' }
 function smiUpravitSekci(id) { return pravoSekce(id) === 'u' }
 function smiUpravitNekterou(sekce) { return (sekce || []).some(smiUpravitSekci) }
+// Sekce Správci (pod Přístupy): jen plný správce a jen po migraci prava-spravcu (1. 12. 2026).
+function smiSekciSpravci() { try { return jePlnySpravce() && !!currentProfile && ('prava_spravce' in currentProfile) } catch (e) { return false } }
 function prvniPovolenaSekce() { const s = SEKCE_SPRAVCE.find(x => smiVidetSekci(x[0])); return s ? s[0] : '' }
 
 // Co ve které sekci omezený správce NEVIDÍ, řeší jeden list stylů: tlačítka v obou
@@ -37499,10 +37507,14 @@ function pravaNaObrazovku() {
     // Seznam správců patří jen plnému správci — po změně práv za běhu hned pryč.
     if (!jePlnySpravce()) { const ks = document.getElementById('spravci-karta'); if (ks) ks.style.display = 'none'; const os = document.getElementById('spravce-okno'); if (os) os.remove() }
     // Sekce Správci (pod Přístupy) jen plnému správci a jen po migraci prava-spravcu.
-    { const ukaz = jePlnySpravce() && !!currentProfile && ('prava_spravce' in currentProfile)
+    { const ukaz = smiSekciSpravci()
       for (const idN of ['nav-spravci', 'nav-spravci-mobile']) { const n = document.getElementById(idN); if (n) n.style.display = ukaz ? '' : 'none' }
       const vs = document.getElementById('v-spravci')
-      if (!ukaz && vs && vs.classList.contains('on')) { const prvni = jePlnySpravce() ? 'pristupy' : prvniPovolenaSekce(); if (prvni) sv(prvni, document.querySelector(`.sb-a[onclick*="sv('${prvni}'"]`)) } }
+      if (!ukaz && vs && vs.classList.contains('on')) {
+        const prvni = jePlnySpravce() ? 'pristupy' : prvniPovolenaSekce()
+        if (prvni) sv(prvni, document.querySelector(`.sb-a[onclick*="sv('${prvni}'"]`))
+        else { vs.classList.remove('on'); const nv = document.getElementById('nav-spravci'); if (nv) nv.classList.remove('on'); const pt = document.getElementById('pt'); if (pt) pt.textContent = '' }
+      } }
     // Úprava dne v docházce: výplata, den bez výplaty a bez provize jsou peníze (schová je styl níž).
     for (const idP of ['edit-att-bez-vyplaty', 'edit-att-bez-provize', 'edit-att-castka']) {
       const el = document.getElementById(idP); if (!el) continue
@@ -37844,6 +37856,7 @@ function obnovPosledniSekci() {
   if (!name || name === 'dashboard') return
   if (!document.getElementById('v-' + name)) return
   if (!smiVidetSekci(name)) return
+  if (name === 'spravci' && !smiSekciSpravci()) return
   // Najdi v nabídce tlačítko té sekce, ať se podbarví to správné.
   const navEl = [...document.querySelectorAll('.sb-a')]
     .find(a => (a.getAttribute('onclick') || '').includes(`sv('${name}'`))
@@ -37852,6 +37865,12 @@ function obnovPosledniSekci() {
 
 function sv(name, navEl) {
   // Práva správců (30. 11. 2026): sekci, kterou omezený správce nevidí, neotevře žádná cesta.
+  // Správci jen plnému správci po migraci — jinak Přístupy (plný) nebo první povolená sekce.
+  if (name === 'spravci' && !smiSekciSpravci()) {
+    const nahrada = jePlnySpravce() ? 'pristupy' : prvniPovolenaSekce()
+    if (!nahrada) return
+    name = nahrada; navEl = document.querySelector(`.sb-a[onclick*="sv('${nahrada}'"]`)
+  }
   if (!smiVidetSekci(name)) {
     const prvni = prvniPovolenaSekce()
     if (!prvni || prvni === name) return
