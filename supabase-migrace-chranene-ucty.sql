@@ -68,12 +68,15 @@ begin
   if new.chraneny_ucet is distinct from old.chraneny_ucet then
     raise exception 'Ochranu účtu jde měnit jen v Supabase.' using errcode = '42501';
   end if;
-  -- Cizí chráněný profil: nic (kromě časových stop a zmenšeniny fotky, kterou appka
-  -- sama opravuje všem — údržba fotek)
+  -- Cizí chráněný profil: nic (kromě časových stop a nové verze téže fotky, kterou
+  -- appka sama obnovuje všem — údržba zmenšenin)
   if old.chraneny_ucet and old.id is distinct from auth.uid() then
     for r in
       select n.key from jsonb_each(to_jsonb(new)) n join jsonb_each(to_jsonb(old)) o using (key)
-       where n.value is distinct from o.value and n.key not in ('updated_at', 'last_seen_at', 'avatar_url')
+       where n.value is distinct from o.value and n.key not in ('updated_at', 'last_seen_at')
+         -- zmenšenina fotky: stejný soubor, jen nová verze za otazníkem (?v=…)
+         and not (n.key = 'avatar_url' and new.avatar_url is not null and old.avatar_url is not null
+                  and split_part(new.avatar_url, '?', 1) = split_part(old.avatar_url, '?', 1))
     loop
       raise exception 'Tento účet je chráněný — nikdo jiný ho nemůže měnit (%).', r.key using errcode = '42501';
     end loop;
