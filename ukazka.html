@@ -9959,7 +9959,17 @@ async function mfaBrana(profile) {
   try {
     const platne = await mfaPlatne()
     if (!currentUser || currentUser.id !== uid) return false            // mezitím odhlášen / jiný účet
-    if (platne) { window._mfaCeka = false; mfaHlidej(); return true }
+    if (platne) {
+      // Čerstvě ověřený kódem, ale Face ID ještě nemá → nabídnout přidání hned (s „Teď ne").
+      try {
+        if (location.hostname === MFA_ADRESA && window.PublicKeyCredential && navigator.credentials) {
+          const { data: kl } = await sb.auth.passkey.list()
+          if (!currentUser || currentUser.id !== uid) return false
+          if (Array.isArray(kl) && !kl.length) { window._mfaPoKodu = true; mfaUkaz('oblicej-nastavit', profile, null); return false }
+        }
+      } catch (e) { console.warn('[ověření] nabídka Face ID:', e && e.message) }
+      window._mfaCeka = false; mfaHlidej(); return true
+    }
     // Nouzový kód z aplikace jen pro toho, kdo ho už má nastavený.
     try { const { data: f } = await sb.auth.mfa.listFactors(); const o = ((f && f.all) || []).filter(x => x.factor_type === 'totp' && x.status === 'verified'); kodFaktor = o.length ? o[0].id : null } catch (e) { kodFaktor = null }
     if (!currentUser || currentUser.id !== uid) return false
@@ -9993,6 +10003,8 @@ async function mfaOblicej(registrovat) {
   if (!uid) return
   const puvodni = tl ? tl.textContent : ''
   _mfaOblicejBezi = true; if (tl) { tl.disabled = true; tl.textContent = 'Čekám na Face ID / Touch ID…' }
+  const ostatni = [...ov.querySelectorAll('button')].filter(x => x !== tl && !x.disabled)      // „Teď ne" apod. během ověřování ne
+  ostatni.forEach(x => { x.disabled = true })
   const zrusil = e => /NotAllowed|AbortError|cancel|ceremony/i.test(String((e && (e.name || e.code)) || '') + ' ' + String((e && e.message) || ''))
   try {
     if (registrovat && !ov._registrovano) {
@@ -10063,6 +10075,7 @@ async function mfaOblicej(registrovat) {
     else rekni('Ověření se nepovedlo: ' + ((e && e.message) || e))
   } finally {
     _mfaOblicejBezi = false
+    ostatni.forEach(x => { x.disabled = false })
     if (tl && tl.isConnected) { tl.disabled = false; tl.textContent = ov._registrovano ? 'Ověřit Face ID / Touch ID' : puvodni }
   }
 }
@@ -10266,8 +10279,10 @@ function mfaHlidej() {
 }
 // Po čerstvém kódu z aplikace jde přidání Face ID odložit (ověření platí 2 dny od kódu).
 async function mfaPreskocit() {
-  const ov = document.getElementById('mfa-brana'); if (!ov) return
-  if (!window._mfaPoKodu || !(await mfaPlatne())) return
+  const ov = document.getElementById('mfa-brana'); if (!ov || _mfaOblicejBezi) return
+  const uid = currentUser && currentUser.id
+  if (!uid || !window._mfaPoKodu || !(await mfaPlatne())) return
+  if (!ov.isConnected || !currentUser || currentUser.id !== uid || _mfaOblicejBezi) return      // mezitím jiný účet / ověřování
   window._mfaPoKodu = false; window._mfaCeka = false
   const profile = ov._profile || currentProfile
   ov.remove(); mfaHlidej(); showAdmin(profile); loadAnnouncement()
