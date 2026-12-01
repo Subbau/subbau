@@ -9912,22 +9912,35 @@ async function _initAppInner(user) {
 // přihlášený, jednou týdně. Otevřená správa se po týdnu sama zamkne (hlídač níž).
 // Dokud ověření neproběhne, _sbFetch nepustí žádný dotaz na data (window._mfaCeka).
 // Týká se jen správců. V ukázce (prázdné SUPABASE_URL) se neověřuje.
-const MFA_PLATNOST_MS = 7 * 24 * 3600 * 1000
-// Je tahle relace ověřená kódem před méně než týdnem? Čas kódu i „teď" bere ze serveru
-// (amr a iat v klíči relace) — posunuté hodiny v počítači na tom nic nezmění (Codex 30. 11.).
-async function mfaPlatne() {
-  const { data: aal, error } = await sb.auth.mfa.getAuthenticatorAssuranceLevel()
+// 1. 12. 2026 majitel: „zrušíme přes ten autentikátor a uděláme Face ID každé 2 dny — buď
+// Face ID, nebo Touch ID". Supabase to umí přes přístupové klíče (Passkeys): telefon / Mac
+// ověří obličej nebo otisk a server vydá novou relaci s časem ověření (amr „passkey"),
+// podepsanou serverem — v prohlížeči se nedá podvrhnout. Platí 2 dny, pak znovu.
+// Klíč je vázaný na adresu MFA_ADRESA (RP ID v Supabase → Authentication → Passkeys);
+// na jiné adrese appka pošle správce tam. Kód z aplikace v telefonu (TOTP) zůstává jen jako
+// nouzová cesta pro toho, kdo ho už má nastavený — až majitel potvrdí, že Face ID jde, pryč.
+const MFA_PLATNOST_MS = 2 * 24 * 3600 * 1000
+const MFA_ADRESA = 'mojestavba.vercel.app'
+// Čas posledního ověření v téhle relaci (sekundy ze serveru), nebo 0.
+async function mfaCasOvereni() {
+  const { data: rel, error } = await sb.auth.getSession()
   if (error) throw error
-  if (!aal || aal.currentLevel !== 'aal2') return false
-  const sek = t => (typeof t === 'number' ? t : (Number(t) || (Date.parse(t) / 1000) || 0))      // sekundy; text s datem pro jistotu taky
-  const kod = ((aal.currentAuthenticationMethods || []).filter(m => m.method === 'totp').map(m => sek(m.timestamp)).sort((a, b) => b - a)[0]) || 0
-  if (!kod) return false
-  let iat = 0
-  try { const { data: rel } = await sb.auth.getSession(); const t = rel && rel.session && rel.session.access_token; iat = Number(JSON.parse(atob(t.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).iat) || 0 } catch (e) { iat = 0 }
-  // „Teď" = pozdější z hodin počítače a vydání klíče serverem (klíč se obnovuje každou hodinu).
+  const t = rel && rel.session && rel.session.access_token
+  if (!t) return { cas: 0, iat: 0, metody: [] }
+  const p = JSON.parse(decodeURIComponent(escape(atob(t.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')))))
+  const sek = x => (typeof x === 'number' ? x : (Number(x) || (Date.parse(x) / 1000) || 0))      // sekundy; text s datem pro jistotu taky
+  const amr = Array.isArray(p.amr) ? p.amr : []
+  const cas = amr.filter(m => m && (m.method === 'totp' || /passkey|webauthn/i.test(String(m.method || '')))).map(m => sek(m.timestamp)).sort((a, b) => b - a)[0] || 0
+  return { cas, iat: Number(p.iat) || 0, metody: amr.map(m => String((m && m.method) || '')).filter(Boolean) }
+}
+// Je tahle relace ověřená obličejem / otiskem (nebo nouzově kódem) před méně než 2 dny?
+// „Teď" = pozdější z hodin počítače a vydání klíče serverem (posunuté hodiny nepomůžou).
+async function mfaPlatne() {
+  const { cas, iat } = await mfaCasOvereni()
+  if (!cas) return false
   const ted = Math.max(Date.now() / 1000, iat)
-  if (kod > ted + 300) return false                       // kód „z budoucnosti" = něco nesedí
-  return ted - kod < MFA_PLATNOST_MS / 1000
+  if (cas > ted + 300) return false                       // ověření „z budoucnosti" = něco nesedí
+  return ted - cas < MFA_PLATNOST_MS / 1000
 }
 // true = smí rovnou do správy; false = ukázala se obrazovka ověření (ta po úspěchu otevře správu sama).
 async function mfaBrana(profile) {
@@ -9936,21 +9949,89 @@ async function mfaBrana(profile) {
   if (!uid) return false
   window._mfaCeka = true          // do ověření žádná data (viz _sbFetch)
   try {
-    const { data: f, error } = await sb.auth.mfa.listFactors()
-    if (error) throw error
-    const overene = ((f && f.all) || []).filter(x => x.factor_type === 'totp' && x.status === 'verified')
-    if (!currentUser || currentUser.id !== uid) return false
-    if (!overene.length) { mfaUkaz('nastavit', profile); return false }
-    const faktor = overene[0]
     const platne = await mfaPlatne()
     if (!currentUser || currentUser.id !== uid) return false            // mezitím odhlášen / jiný účet
     if (platne) { window._mfaCeka = false; mfaHlidej(); return true }
-    mfaUkaz('overit', profile, faktor.id)
+    // Nouzový kód z aplikace jen pro toho, kdo ho už má nastavený.
+    let kodFaktor = null
+    try { const { data: f } = await sb.auth.mfa.listFactors(); const o = ((f && f.all) || []).filter(x => x.factor_type === 'totp' && x.status === 'verified'); kodFaktor = o.length ? o[0].id : null } catch (e) { kodFaktor = null }
+    if (!currentUser || currentUser.id !== uid) return false
+    if (location.hostname !== MFA_ADRESA) { mfaUkaz('adresa', profile, kodFaktor); return false }
+    if (!window.PublicKeyCredential || !navigator.credentials) { mfaUkaz('nepodporuje', profile, kodFaktor); return false }
+    let klicu = 0
+    const { data: kl, error: ek } = await sb.auth.passkey.list()
+    if (ek) throw ek
+    klicu = Array.isArray(kl) ? kl.length : (kl && Array.isArray(kl.passkeys) ? kl.passkeys.length : 0)
+    if (!currentUser || currentUser.id !== uid) return false
+    mfaUkaz(klicu ? 'oblicej' : 'oblicej-nastavit', profile, kodFaktor)
     return false
   } catch (e) {
-    try { denikChybZapis('mfa|chyba', 'Dvoufázové ověření se nenačetlo: ' + ((e && (e.code || e.message)) || e), { kod: (e && e.code) || undefined, stav: (e && e.status) || undefined }) } catch (x) { console.warn('[deník chyb]', x) }
+    try { denikChybZapis('mfa|chyba', 'Ověření správce se nenačetlo: ' + ((e && (e.code || e.message)) || e), { kod: (e && e.code) || undefined, stav: (e && e.status) || undefined }) } catch (x) { console.warn('[deník chyb]', x) }
     mfaUkaz('chyba', profile, null, e)
     return false
+  }
+}
+// Face ID / Touch ID: (nové zařízení: nejdřív zaregistrovat klíč) → ověřit → správa.
+let _mfaOblicejBezi = false
+async function mfaOblicej(registrovat) {
+  if (_mfaOblicejBezi) return
+  const ov = document.getElementById('mfa-brana'); if (!ov) return
+  const chyba = ov.querySelector('#mfa-chyba'), tl = ov.querySelector('#mfa-oblicej')
+  const rekni = t => { if (chyba) { chyba.textContent = t; chyba.style.display = 'block' } }
+  if (chyba) chyba.style.display = 'none'
+  const uid = currentUser && currentUser.id
+  if (!uid) return
+  const puvodni = tl ? tl.textContent : ''
+  _mfaOblicejBezi = true; if (tl) { tl.disabled = true; tl.textContent = 'Čekám na Face ID / Touch ID…' }
+  const zrusil = e => /NotAllowed|AbortError|cancel|ceremony/i.test(String((e && (e.name || e.code)) || '') + ' ' + String((e && e.message) || ''))
+  try {
+    if (registrovat) {
+      const { error } = await sb.auth.registerPasskey()
+      if (error) {
+        if (zrusil(error)) { rekni('Přidání zrušeno. Zkuste to znovu a potvrďte obličejem nebo otiskem.'); return }
+        const k = String(error.code || error.message || '')
+        rekni(/disabled|not.?enabled|passkey_disabled/i.test(k) ? 'Ověření obličejem není v Supabase zapnuté — dejte vědět majiteli.' : 'Zařízení se nepodařilo přidat: ' + (error.message || k))
+        try { denikChybZapis('mfa|registrace', 'Přidání Face ID / Touch ID se nepovedlo (' + (error.code || error.status || error.name || 'chyba') + ')', { kod: error.code || error.name || undefined, stav: error.status || undefined }) } catch (x) { console.warn('[deník chyb]', x) }
+        return
+      }
+      if (tl) tl.textContent = 'Hotovo — ještě jednou pro potvrzení…'
+    }
+    if (!currentUser || currentUser.id !== uid || !ov.isConnected) return
+    const { data, error } = await sb.auth.signInWithPasskey()
+    if (error) {
+      if (zrusil(error)) { rekni('Ověření zrušeno. Zkuste to znovu.'); return }
+      rekni('Ověření se nepovedlo: ' + (error.message || error.code || 'chyba'))
+      try { denikChybZapis('mfa|oblicej', 'Ověření Face ID / Touch ID se nepovedlo (' + (error.code || error.status || error.name || 'chyba') + ')', { kod: error.code || error.name || undefined, stav: error.status || undefined }) } catch (x) { console.warn('[deník chyb]', x) }
+      return
+    }
+    const novy = data && (data.user || (data.session && data.session.user))
+    if (!novy || novy.id !== uid) {
+      // Vybral klíč JINÉHO účtu → přihlásil se jako on; převezme to obsluha přihlášení.
+      ov.remove()
+      try { denikChybZapis('mfa|jiny-ucet', 'Face ID / Touch ID přihlásilo jiný účet než ten, kdo ověřoval', null, { trida: 'udalost' }) } catch (x) { console.warn('[deník chyb]', x) }
+      return
+    }
+    currentUser = novy
+    if (!(await mfaPlatne())) {
+      const { metody } = await mfaCasOvereni()
+      rekni('Ověření proběhlo, ale server ho nepotvrdil. Dejte vědět majiteli.')
+      try { denikChybZapis('mfa|bez-casu', 'Po Face ID / Touch ID chybí čas ověření v relaci (metody: ' + metody.join(',') + ')', { kod: 'amr' }) } catch (x) { console.warn('[deník chyb]', x) }
+      return
+    }
+    const { metody } = await mfaCasOvereni()
+    window._mfaCeka = false
+    const profile = ov._profile || currentProfile
+    ov.remove()
+    mfaHlidej()
+    try { denikChybZapis('mfa|ok', 'Ověření správce prošlo (' + (registrovat ? 'nové zařízení, ' : '') + 'Face ID / Touch ID; metody: ' + metody.join(',') + ')', null, { trida: 'udalost' }) } catch (x) { console.warn('[deník chyb]', x) }
+    showAdmin(profile)
+    loadAnnouncement()
+  } catch (e) {
+    if (zrusil(e)) rekni('Ověření zrušeno. Zkuste to znovu.')
+    else rekni('Ověření se nepovedlo: ' + ((e && e.message) || e))
+  } finally {
+    _mfaOblicejBezi = false
+    if (tl && tl.isConnected) { tl.disabled = false; tl.textContent = puvodni }
   }
 }
 function mfaUkaz(rezim, profile, faktorId, chybaPredtim) {
@@ -9969,16 +10050,51 @@ function mfaUkaz(rezim, profile, faktorId, chybaPredtim) {
     <button type="button" id="mfa-ok" onclick="mfaOvereni()" style="width:100%;margin-top:14px;padding:14px;border:none;border-radius:11px;background:#9c3b22;color:#fff;font-size:16px;font-weight:800;font-family:inherit;cursor:pointer">Ověřit a pokračovat</button>
     <button type="button" onclick="mfaOdhlasit()" style="width:100%;margin-top:10px;padding:11px;border:1.5px solid #d8cfc2;border-radius:11px;background:#fff;color:#4a4038;font-size:14px;font-weight:700;font-family:inherit;cursor:pointer">Odhlásit se</button>`
   let obsah = ''
-  if (rezim === 'chyba') {
+  const btnHl = 'width:100%;margin-top:14px;padding:15px;border:none;border-radius:11px;background:#9c3b22;color:#fff;font-size:16px;font-weight:800;font-family:inherit;cursor:pointer'
+  const btnVed = 'width:100%;margin-top:10px;padding:11px;border:1.5px solid #d8cfc2;border-radius:11px;background:#fff;color:#4a4038;font-size:14px;font-weight:700;font-family:inherit;cursor:pointer'
+  const chybaBox = '<div id="mfa-chyba" style="display:none;margin-top:12px;background:#f7e9e5;color:#9c3b22;border-radius:9px;padding:10px 12px;font-weight:700;font-size:13px"></div>'
+  const odhlasit = `<button type="button" onclick="mfaOdhlasit()" style="${btnVed}">Odhlásit se</button>`
+  // Nouzově kódem z aplikace — jen kdo ho má nastavený (do potvrzení, že Face ID jde).
+  const nouzeKod = faktorId ? `<button type="button" onclick="mfaUkaz('overit', document.getElementById('mfa-brana')._profile, '${jsStr(faktorId)}')" style="display:block;margin:14px auto 0;background:none;border:none;color:#8a7f72;font-size:12.5px;text-decoration:underline;font-family:inherit;cursor:pointer">Nouzově kódem z aplikace v telefonu</button>` : ''
+  const ztrata = '<p style="font-size:12px;color:#8a7f72;margin:14px 0 0">Nový nebo ztracený telefon? Ať vám plný správce v sekci Správci vynuluje ověření — pak si zařízení přidáte znovu.</p>'
+  if (rezim === 'oblicej') {
+    obsah = `<h3 style="margin:0 0 8px;font-size:20px">🔐 Ověření správce</h3>
+      <p style="font-size:14px;line-height:1.5;color:#4a4038;margin:0">Potvrďte, že jste to vy — <b>obličejem (Face ID)</b> nebo <b>otiskem prstu (Touch ID)</b>. Zeptáme se zase za 2 dny.</p>
+      ${chybaBox}
+      <button type="button" id="mfa-oblicej" onclick="mfaOblicej(false)" style="${btnHl}">Ověřit Face ID / Touch ID</button>
+      ${odhlasit}
+      <button type="button" onclick="mfaOblicej(true)" style="display:block;margin:14px auto 0;background:none;border:none;color:#8a7f72;font-size:12.5px;text-decoration:underline;font-family:inherit;cursor:pointer">Na tomhle zařízení Face ID / Touch ID ještě přidané nemám</button>
+      ${nouzeKod}${ztrata}`
+  } else if (rezim === 'oblicej-nastavit') {
+    obsah = `<h3 style="margin:0 0 8px;font-size:20px">🔐 Přidejte Face ID / Touch ID</h3>
+      <p style="font-size:14px;line-height:1.5;color:#4a4038;margin:0 0 10px">Správa je chráněná vaším obličejem nebo otiskem prstu. Nastavuje se jednou na zařízení:</p>
+      <ol style="font-size:14px;line-height:1.55;color:#4a4038;margin:0;padding-left:20px">
+        <li>Klepněte na tlačítko níž.</li>
+        <li>Telefon se zeptá na uložení přístupového klíče — potvrďte <b>obličejem nebo otiskem</b>.</li>
+        <li>Hned potom ještě jednou potvrďte — tím se přihlásíte.</li>
+      </ol>
+      ${chybaBox}
+      <button type="button" id="mfa-oblicej" onclick="mfaOblicej(true)" style="${btnHl}">Přidat toto zařízení</button>
+      ${odhlasit}${nouzeKod}${ztrata}`
+  } else if (rezim === 'adresa') {
+    obsah = `<h3 style="margin:0 0 8px;font-size:20px">🔐 Ověření správce</h3>
+      <p style="font-size:14px;line-height:1.5;color:#4a4038;margin:0">Face ID / Touch ID funguje na adrese <b>${MFA_ADRESA}</b>. Otevřete správu tam (přihlásíte se znovu e-mailem a heslem).</p>
+      <a href="https://${MFA_ADRESA}/" style="display:block;box-sizing:border-box;text-align:center;text-decoration:none;${btnHl}">Pokračovat na ${MFA_ADRESA}</a>
+      ${odhlasit}${nouzeKod}`
+  } else if (rezim === 'nepodporuje') {
+    obsah = `<h3 style="margin:0 0 8px;font-size:20px">🔐 Ověření správce</h3>
+      <p style="font-size:14px;line-height:1.5;color:#4a4038;margin:0">Tenhle prohlížeč neumí ověření obličejem ani otiskem. Otevřete správu v <b>Safari</b> (iPhone, Mac) nebo v <b>Chrome</b> (Android, počítač).</p>
+      ${odhlasit}${nouzeKod}`
+  } else if (rezim === 'chyba') {
     obsah = `<h3 style="margin:0 0 10px;font-size:20px">Dvoufázové ověření se nenačetlo</h3>
       <p style="font-size:14px;line-height:1.5;color:#4a4038">Nejspíš slabé připojení. Zkuste to znovu za chvíli.</p>
       <button type="button" onclick="location.reload()" style="width:100%;margin-top:6px;padding:14px;border:none;border-radius:11px;background:#9c3b22;color:#fff;font-size:16px;font-weight:800;font-family:inherit;cursor:pointer">Zkusit znovu</button>
       <button type="button" onclick="mfaOdhlasit()" style="width:100%;margin-top:10px;padding:11px;border:1.5px solid #d8cfc2;border-radius:11px;background:#fff;color:#4a4038;font-size:14px;font-weight:700;font-family:inherit;cursor:pointer">Odhlásit se</button>`
   } else if (rezim === 'overit') {
     obsah = `<h3 style="margin:0 0 8px;font-size:20px">🔐 Ověření správce</h3>
-      <p style="font-size:14px;line-height:1.5;color:#4a4038;margin:0 0 14px">Otevřete v telefonu aplikaci <b>Google Authenticator</b> nebo <b>Microsoft Authenticator</b> a opište šestimístné číslo u řádku <b>Moje Stavba</b>. Dokud se neodhlásíte, zeptáme se zase za týden.</p>
+      <p style="font-size:14px;line-height:1.5;color:#4a4038;margin:0 0 14px">Otevřete v telefonu aplikaci <b>Google Authenticator</b> nebo <b>Microsoft Authenticator</b> a opište šestimístné číslo u řádku <b>Moje Stavba</b>. Platí 2 dny.</p>
       ${kodPole}${tlacitka}
-      <p style="font-size:12px;color:#8a7f72;margin:14px 0 0">Ztratili jste telefon? Ať vám plný správce v Přístupech → Správci vynuluje dvoufázové ověření.</p>`
+      <p style="font-size:12px;color:#8a7f72;margin:14px 0 0">Ztratili jste telefon? Ať vám plný správce v sekci Správci vynuluje ověření.</p>`
   } else {
     obsah = `<h3 style="margin:0 0 8px;font-size:20px">🔐 Nastavte dvoufázové ověření</h3>
       <p style="font-size:14px;line-height:1.5;color:#4a4038;margin:0 0 10px">Správa je chráněná kódem z telefonu. Nastavuje se jednou, trvá to dvě minuty:</p>

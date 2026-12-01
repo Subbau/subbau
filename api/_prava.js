@@ -33,19 +33,21 @@ function smi(spravce, sekce, uroven) {
   return uroven === 'c' ? (mam === 'c' || mam === 'u') : mam === 'u';
 }
 
-// Dvoufázové ověření (30. 11. 2026): relace musí být ověřená kódem z aplikace (aal2) a kód
-// mladší 7 dní — stejně jako brána v appce. Klíč relace už ověřil Supabase (/auth/v1/user
-// níž), tady se jen čte jeho obsah. Čas „teď" = pozdější z hodin serveru a vydání klíče.
-const MFA_PLATNOST_S = 7 * 24 * 3600;
+// Ověření správce (30. 11. 2026, od 1. 12. Face ID / Touch ID každé 2 dny): relace musí nést
+// čas ověření přístupovým klíčem (amr „passkey") — nebo nouzově kódem z aplikace (amr „totp",
+// do potvrzení, že Face ID jde) — mladší 2 dní. Stejné pravidlo jako brána v appce. Klíč relace
+// už ověřil Supabase (/auth/v1/user níž), tady se jen čte jeho obsah. Čas „teď" = pozdější
+// z hodin serveru a vydání klíče.
+const MFA_PLATNOST_S = 2 * 24 * 3600;
 function mfaOvereno(token) {
   try {
     const p = JSON.parse(Buffer.from(String(token).split('.')[1], 'base64url').toString('utf8'));
-    if (p.aal !== 'aal2') return false;
     // Čas je v klíči číslo (sekundy); pro jistotu se přečte i text s datem.
     const sek = (t) => (typeof t === 'number' ? t : (Number(t) || (Date.parse(t) / 1000) || 0));
-    const kod = Math.max(0, ...((Array.isArray(p.amr) ? p.amr : []).filter((m) => m && m.method === 'totp').map((m) => sek(m.timestamp))));
+    const metoda = (m) => m && (m.method === 'totp' || /passkey|webauthn/i.test(String(m.method || '')));
+    const kdy = Math.max(0, ...((Array.isArray(p.amr) ? p.amr : []).filter(metoda).map((m) => sek(m.timestamp))));
     const ted = Math.max(Date.now() / 1000, Number(p.iat) || 0);
-    return kod > 0 && kod <= ted + 300 && ted - kod < MFA_PLATNOST_S;
+    return kdy > 0 && kdy <= ted + 300 && ted - kdy < MFA_PLATNOST_S;
   } catch (e) { return false; }
 }
 

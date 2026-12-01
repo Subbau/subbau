@@ -11,7 +11,7 @@
 // akce 'zalozit': { jmeno, email, heslo, prava }   prava = null → plný správce,
 //                 jinak { sekce: 'c' | 'u' } (neznámé sekce a hodnoty se zahodí)
 // akce 'heslo':   { userId, heslo }                nové heslo OMEZENÉMU správci
-// akce 'mfa-reset': { userId }                       smaže dvoufázové ověření jinému správci (ztracený telefon)
+// akce 'mfa-reset': { userId }                       smaže ověření jinému správci (ztracený telefon): kódy z aplikace i přístupové klíče (Face ID / Touch ID)
 //                 (plnému správci heslo takhle změnit nejde — jen on sám)
 // Chráněnému účtu (profiles.chraneny_ucet, 1. 12. 2026) nejde ani heslo, ani vynulovat ověření.
 // Heslo ani e-mail se nikam nezapisují (deník dostane jen krok a kód chyby).
@@ -109,6 +109,26 @@ module.exports = async function handler(req, res) {
         if (!d.ok) {
           await zapisChybuServeru('admin-novy-spravce', 'Ověření správce se nesmazalo (HTTP ' + d.status + ')', { krok: 'mfa-smazat', stav: d.status, ucet: kdo.id });
           res.status(502).json({ ok: false, error: 'factor_delete_failed', smazano }); return;
+        }
+        smazano++;
+      }
+      // Přístupové klíče (Face ID / Touch ID, 1. 12. 2026) — ztracený telefon → smazat všechny.
+      const pk = await fetch(`${P.SUPABASE_URL}/auth/v1/admin/users/${encodeURIComponent(userId)}/passkeys`, { headers: hl, signal: AbortSignal.timeout(8000) });
+      if (!pk.ok) {
+        await zapisChybuServeru('admin-novy-spravce', 'Seznam přístupových klíčů správce se nenačetl (HTTP ' + pk.status + ')', { krok: 'klice-seznam', stav: pk.status, ucet: kdo.id });
+        res.status(502).json({ ok: false, error: 'passkeys_failed', smazano }); return;
+      }
+      const pkTelo = await pk.json().catch(() => null);
+      const klice = Array.isArray(pkTelo) ? pkTelo : (pkTelo && Array.isArray(pkTelo.passkeys) ? pkTelo.passkeys : null);
+      if (!klice || klice.some((x) => !x || !/^[A-Za-z0-9_-]{1,200}$/.test(String(x.id || '')))) {
+        await zapisChybuServeru('admin-novy-spravce', 'Seznam přístupových klíčů správce má nečekaný tvar', { krok: 'klice-seznam', ucet: kdo.id });
+        res.status(502).json({ ok: false, error: 'passkeys_failed', smazano }); return;
+      }
+      for (const x of klice) {
+        const d = await fetch(`${P.SUPABASE_URL}/auth/v1/admin/users/${encodeURIComponent(userId)}/passkeys/${encodeURIComponent(x.id)}`, { method: 'DELETE', headers: hl, signal: AbortSignal.timeout(8000) });
+        if (!d.ok) {
+          await zapisChybuServeru('admin-novy-spravce', 'Přístupový klíč správce se nesmazal (HTTP ' + d.status + ')', { krok: 'klice-smazat', stav: d.status, ucet: kdo.id });
+          res.status(502).json({ ok: false, error: 'passkey_delete_failed', smazano }); return;
         }
         smazano++;
       }
