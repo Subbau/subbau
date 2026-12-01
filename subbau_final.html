@@ -9012,6 +9012,9 @@ async function mfaBrana(profile) {
     if (ek) throw ek
     klicu = Array.isArray(kl) ? kl.length : (kl && Array.isArray(kl.passkeys) ? kl.passkeys.length : 0)
     if (!currentUser || currentUser.id !== uid) return false
+    // Supabase (1. 12., snímek majitele): „AAL2 session is required to manage passkeys when MFA is
+    // enabled" — kdo má kód z aplikace, opíše ho naposledy, pak přidá Face ID a kód se sám zruší.
+    if (!klicu && kodFaktor) { window._mfaPakPridatFaceId = true; mfaUkaz('overit', profile, kodFaktor); return false }
     mfaUkaz(klicu ? 'oblicej' : 'oblicej-nastavit', profile, kodFaktor)
     return false
   } catch (e) {
@@ -9048,11 +9051,21 @@ async function mfaOblicej(registrovat) {
       if (error) {
         if (zrusil(error)) { rekni('Přidání zrušeno. Zkuste to znovu a potvrďte obličejem nebo otiskem.'); return }
         const k = String(error.code || error.message || '')
+        if (/aal2/i.test(k + ' ' + (error.message || '')) && ov._faktor) { window._mfaPakPridatFaceId = true; mfaUkaz('overit', ov._profile, ov._faktor); return }
         rekni(/disabled|not.?enabled|passkey_disabled/i.test(k) ? 'Ověření obličejem není v Supabase zapnuté — dejte vědět majiteli.' : 'Zařízení se nepodařilo přidat: ' + (error.message || k))
         try { denikChybZapis('mfa|registrace', 'Přidání Face ID / Touch ID se nepovedlo (' + (error.code || error.status || error.name || 'chyba') + ')', { kod: error.code || error.name || undefined, stav: error.status || undefined }) } catch (x) { console.warn('[deník chyb]', x) }
         return
       }
-      // Klíč vznikl: další klepnutí už jen ověřuje (zrušená druhá výzva nesmí registrovat znovu).
+      // Klíč vznikl: kód z aplikace už není potřeba (majitel: „zrušíme přes ten autentikátor") —
+      // zrušit ho teď, dokud je relace ověřená kódem (aal2); po Face ID by to Supabase nedovolil.
+      try {
+        const { data: f } = await sb.auth.mfa.listFactors()
+        for (const x of ((f && f.all) || []).filter(x => x.factor_type === 'totp')) {
+          const { error: eu } = await sb.auth.mfa.unenroll({ factorId: x.id })
+          if (eu) try { denikChybZapis('mfa|kod-zrusit', 'Kód z aplikace se po přidání Face ID nezrušil (' + (eu.code || eu.status || 'chyba') + ')', { kod: eu.code || undefined }) } catch (y) { console.warn('[deník chyb]', y) }
+        }
+      } catch (x) { console.warn('[ověření] zrušení kódu:', x && x.message) }
+      // Další klepnutí už jen ověřuje (zrušená druhá výzva nesmí registrovat znovu).
       ov._registrovano = true
       if (tl) tl.setAttribute('onclick', 'mfaOblicej(false)')
       if (tl) tl.textContent = 'Hotovo — ještě jednou pro potvrzení…'
@@ -9080,7 +9093,7 @@ async function mfaOblicej(registrovat) {
       return
     }
     const { metody } = await mfaCasOvereni()
-    window._mfaCeka = false
+    window._mfaCeka = false; window._mfaPoKodu = false
     const profile = ov._profile || currentProfile
     ov.remove()
     mfaHlidej()
@@ -9136,7 +9149,7 @@ function mfaUkaz(rezim, profile, faktorId, chybaPredtim) {
       </ol>
       ${chybaBox}
       <button type="button" id="mfa-oblicej" onclick="mfaOblicej(true)" style="${btnHl}">Přidat toto zařízení</button>
-      ${odhlasit}${nouzeKod}${ztrata}`
+      ${window._mfaPoKodu ? `<button type="button" onclick="mfaPreskocit()" style="${btnVed}">Teď ne — pokračovat do správy</button>` : odhlasit}${nouzeKod}${ztrata}`
   } else if (rezim === 'adresa') {
     obsah = `<h3 style="margin:0 0 8px;font-size:20px">🔐 Ověření správce</h3>
       <p style="font-size:14px;line-height:1.5;color:#4a4038;margin:0">Face ID / Touch ID funguje na adrese <b>${MFA_ADRESA}</b>. Otevřete správu tam (přihlásíte se znovu e-mailem a heslem).</p>
@@ -9151,6 +9164,10 @@ function mfaUkaz(rezim, profile, faktorId, chybaPredtim) {
       <p style="font-size:14px;line-height:1.5;color:#4a4038">Nejspíš slabé připojení. Zkuste to znovu za chvíli.</p>
       <button type="button" onclick="location.reload()" style="width:100%;margin-top:6px;padding:14px;border:none;border-radius:11px;background:#9c3b22;color:#fff;font-size:16px;font-weight:800;font-family:inherit;cursor:pointer">Zkusit znovu</button>
       <button type="button" onclick="mfaOdhlasit()" style="width:100%;margin-top:10px;padding:11px;border:1.5px solid #d8cfc2;border-radius:11px;background:#fff;color:#4a4038;font-size:14px;font-weight:700;font-family:inherit;cursor:pointer">Odhlásit se</button>${nouzeKod}`
+  } else if (rezim === 'overit' && window._mfaPakPridatFaceId) {
+    obsah = `<h3 style="margin:0 0 8px;font-size:20px">🔐 Naposledy kód z aplikace</h3>
+      <p style="font-size:14px;line-height:1.5;color:#4a4038;margin:0 0 14px">Ověření se mění na <b>Face ID / Touch ID</b>. Ještě <b>naposledy</b> otevřete aplikaci <b>Google Authenticator</b> nebo <b>Microsoft Authenticator</b> a opište číslo u řádku <b>Moje Stavba</b>. Hned potom přidáte Face ID a kód už nebudete potřebovat.</p>
+      ${kodPole}${tlacitka}`
   } else if (rezim === 'overit') {
     obsah = `<h3 style="margin:0 0 8px;font-size:20px">🔐 Ověření správce</h3>
       <p style="font-size:14px;line-height:1.5;color:#4a4038;margin:0 0 14px">Otevřete v telefonu aplikaci <b>Google Authenticator</b> nebo <b>Microsoft Authenticator</b> a opište šestimístné číslo u řádku <b>Moje Stavba</b>. Platí 2 dny.</p>
@@ -9256,6 +9273,12 @@ async function mfaOvereni() {
       return
     }
     if (!currentUser || currentUser.id !== uid) { ov.remove(); return }
+    if (window._mfaPakPridatFaceId) {
+      window._mfaPakPridatFaceId = false; window._mfaPoKodu = true
+      try { denikChybZapis('mfa|kod-pak-oblicej', 'Kód z aplikace prošel — teď přidání Face ID / Touch ID', null, { trida: 'udalost' }) } catch (x) { console.warn('[deník chyb]', x) }
+      mfaUkaz('oblicej-nastavit', ov._profile || currentProfile, null)
+      return
+    }
     window._mfaCeka = false
     const profile = ov._profile || currentProfile
     ov.remove()
@@ -9282,6 +9305,14 @@ function mfaHlidej() {
   }
   _mfaHlidacInt = setInterval(kontrola, 60000)
   document.addEventListener('visibilitychange', kontrola)
+}
+// Po čerstvém kódu z aplikace jde přidání Face ID odložit (ověření platí 2 dny od kódu).
+async function mfaPreskocit() {
+  const ov = document.getElementById('mfa-brana'); if (!ov) return
+  if (!window._mfaPoKodu || !(await mfaPlatne())) return
+  window._mfaPoKodu = false; window._mfaCeka = false
+  const profile = ov._profile || currentProfile
+  ov.remove(); mfaHlidej(); showAdmin(profile); loadAnnouncement()
 }
 function mfaOdhlasit() { const ov = document.getElementById('mfa-brana'); if (ov) ov.remove(); try { doLogout() } catch (e) { location.reload() } }
 
