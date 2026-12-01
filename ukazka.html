@@ -9726,6 +9726,9 @@ async function initApp(user) {
   // Tvrdá pojistka proti dvojímu souběžnému běhu (dva SIGNED_IN eventy)
   if (initAppRunning) { console.log('[initApp] už běží — přeskakuji druhý běh'); return }
   initAppRunning = true
+  // Brána ověření jiného účtu (přepnutí účtu i uprostřed startu, Codex 1. 12.) nesmí blokovat
+  // načtení tohohle účtu — je-li správce, start si bránu nastaví znovu.
+  if (window._mfaCeka && user && window._mfaUcet && window._mfaUcet !== user.id) { window._mfaCeka = false; const ob = document.getElementById('mfa-brana'); if (ob) ob.remove() }
   try {
     await _initAppInner(user)
   } finally {
@@ -9818,7 +9821,7 @@ async function _initAppInner(user) {
   }
 
   // Správce: lišta oznámení až po dvoufázovém ověření (showAdmin ji načte sám) — audit 30. 11.
-  if (String(profile.role || '').trim().toLowerCase() === 'admin' && SUPABASE_URL) window._mfaCeka = true
+  if (String(profile.role || '').trim().toLowerCase() === 'admin' && SUPABASE_URL) { window._mfaCeka = true; window._mfaUcet = user.id }
   else loadAnnouncement()
   initAppDone = true  // profil načten, dál už nic neblokuje → zruš nouzový timeout
   clearAuthTimeout()
@@ -9951,6 +9954,7 @@ async function mfaBrana(profile) {
   const uid = currentUser && currentUser.id
   if (!uid) return false
   window._mfaCeka = true          // do ověření žádná data (viz _sbFetch)
+  window._mfaUcet = uid
   let kodFaktor = null
   try {
     const platne = await mfaPlatne()

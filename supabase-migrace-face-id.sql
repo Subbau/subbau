@@ -43,6 +43,8 @@ begin
     set search_path = auth, public
     as $b$
     begin
+      -- zámek na účet: dvě souběžná přidání téhož účtu se seřadí (Codex 1. 12.)
+      perform pg_advisory_xact_lock(hashtextextended('jeden_pristupovy_klic:' || new.user_id::text, 0));
       if exists (select 1 from auth.%I k where k.user_id = new.user_id) then
         raise exception 'Face ID / Touch ID už na účtu je — další zařízení jde přidat jen po vynulování ověření.' using errcode = '42501';
       end if;
