@@ -11390,7 +11390,9 @@ async function nactiSpravce() {
   // Bez migrace sloupec prava_spravce v profilu není → karta se neukazuje a databáze se na něj neptá.
   if (!jePlnySpravce() || !currentProfile || !('prava_spravce' in currentProfile)) { karta.style.display = 'none'; return }
   // Chráněné účty (1. 12. 2026): sloupec chraneny_ucet je až po migraci chranene-ucty — bez ní se nečte.
-  const { data, error } = await sb.from('profiles').select('id, full_name, email, is_active, prava_spravce, last_seen_at' + (currentProfile && ('chraneny_ucet' in currentProfile) ? ', chraneny_ucet' : '')).eq('role', 'admin').order('full_name')
+  const cti = sl => sb.from('profiles').select(sl).eq('role', 'admin').order('full_name')
+  let { data, error } = await cti('id, full_name, email, is_active, prava_spravce, last_seen_at, chraneny_ucet')
+  if (error && /42703|chraneny_ucet/.test(String(error.code) + ' ' + String(error.message)) && !/prava_spravce/.test(String(error.message))) ({ data, error } = await cti('id, full_name, email, is_active, prava_spravce, last_seen_at'))
   // Sloupec prava_spravce ještě není (migrace neproběhla) → karta se neukazuje vůbec.
   if (error) { karta.style.display = 'none'; if (!/42703|prava_spravce/.test(String(error.code) + ' ' + String(error.message))) console.warn('[správci] načtení:', error.message); return }
   // Ve výpisu je i vlastní řádek: když mi mezitím jiný správce práva omezil (nebo vzal roli),
@@ -11480,6 +11482,7 @@ let _spravceUklada = false
 async function spravceUloz() {
   if (_spravceUklada || !jePlnySpravce()) return
   const ov = document.getElementById('spravce-okno'); if (!ov) return
+  { const idC = ov.dataset.id || ''; const c = idC && _spravci.find(x => x.id === idC); if (c && c.chraneny_ucet === true) { ov.remove(); return } }
   const chyba = ov.querySelector('#spr-chyba'), tl = ov.querySelector('#spr-ulozit')
   const rekni = t => { chyba.textContent = t; chyba.style.display = 'block' }
   chyba.style.display = 'none'

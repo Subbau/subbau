@@ -68,11 +68,12 @@ begin
   if new.chraneny_ucet is distinct from old.chraneny_ucet then
     raise exception 'Ochranu účtu jde měnit jen v Supabase.' using errcode = '42501';
   end if;
-  -- Cizí chráněný profil: nic (kromě časových stop)
+  -- Cizí chráněný profil: nic (kromě časových stop a zmenšeniny fotky, kterou appka
+  -- sama opravuje všem — údržba fotek)
   if old.chraneny_ucet and old.id is distinct from auth.uid() then
     for r in
       select n.key from jsonb_each(to_jsonb(new)) n join jsonb_each(to_jsonb(old)) o using (key)
-       where n.value is distinct from o.value and n.key not in ('updated_at', 'last_seen_at')
+       where n.value is distinct from o.value and n.key not in ('updated_at', 'last_seen_at', 'avatar_url')
     loop
       raise exception 'Tento účet je chráněný — nikdo jiný ho nemůže měnit (%).', r.key using errcode = '42501';
     end loop;
@@ -95,6 +96,18 @@ update public.profiles p
  where u.id = p.id
    and lower(u.email) in ('svamberkovi1312@gmail.com', 'info@subbau.cz');
 
+-- Pojistka: oba účty musí být opravdu chráněné, jinak se nic neuloží.
+do $kontrola$
+declare v_pocet int;
+begin
+  select count(*) into v_pocet
+    from public.profiles p join auth.users u on u.id = p.id
+   where p.chraneny_ucet and lower(u.email) in ('svamberkovi1312@gmail.com', 'info@subbau.cz');
+  if v_pocet <> 2 then
+    raise exception 'Chráněné mají být 2 účty, našel jsem %. Některý e-mail nesedí s přihlašováním — nic se neuložilo.', v_pocet;
+  end if;
+end $kontrola$;
+
 commit;
 
 notify pgrst, 'reload schema';
@@ -104,6 +117,6 @@ notify pgrst, 'reload schema';
 select p.full_name as "jméno", p.role as "role", p.chraneny_ucet as "chráněný",
        (select count(*) from pg_trigger
          where tgname = 'profiles_zamek_chraneny_trg' and not tgisinternal) as "pojistka"
-  from public.profiles p
- where p.chraneny_ucet
+  from public.profiles p join auth.users u on u.id = p.id
+ where lower(u.email) in ('svamberkovi1312@gmail.com', 'info@subbau.cz')
  order by p.full_name;
