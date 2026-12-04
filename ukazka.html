@@ -19157,7 +19157,7 @@ function fotkaHtml(url, jmeno, px, obdelnik, workerId) {
   return `<span data-fotka="obal" onclick="event.stopPropagation();showAvatarPreview('${jsStr(url)}')" title="${zeme ? escAttr(zeme) + ' · k' : 'K'}liknutím zvětšíte"
       style="display:inline-flex;cursor:zoom-in;background:#e9e3d9;${obal}">
     ${iniciraly.replace('display:flex;', 'display:none;')}
-    <img src="${escAttr(fotkaAdresa(fotkaDoSeznamu(url)))}" alt="" decoding="async" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover" onerror="fotkaChyba(this)">
+    <img src="${escAttr(fotkaAdresa(fotkaDoSeznamu(url)))}" alt="" decoding="async" crossorigin="anonymous" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover" onerror="fotkaChyba(this)">
     ${vlajka}
   </span>`
 }
@@ -19415,6 +19415,91 @@ function _fotkaHlidac() {
   }
 }
 setInterval(_fotkaHlidac, 2000)
+
+// FOTKA JEN DO PŮLKY (4. 12. 2026; majitel posílá snímek Docházky — Vasyl Chup a Petr
+// Fuks mají fotku jen nahoře, zbytek bílý: „fotky !!"). Úložiště je v pořádku: všech 69
+// malých i velkých fotek se stáhlo celých. Fotka se usekne CESTOU — když spojení přenos
+// ukončí v půlce „slušně", Safari (WebKit) ji ohlásí jako NAČTENOU (load, complete,
+// žádná chyba) a nedokreslený zbytek nechá jednobarevný (šedý, bílý nebo průhledný).
+// Hlídač zaseknutých fotek ani fotkaChyba se o ní nedozví, protože z jejich pohledu je
+// všechno v pořádku, a půlka visí, dokud se stránka nepřenačte (zkouška
+// ~/sb-zkousky/fotky-pulka: useknutý přenos = load, ne error).
+// Teď se každá načtená fotka v seznamu zmenší na 30×40 a prohlédnou se spodní řádky:
+// nedokreslený zbytek je přes celou šířku JEDNOBAREVNÝ — u skutečné fotky (ramena,
+// oblečení, šum v pozadí) to skoro nebývá. Useknutá fotka se načte znovu z jiné adresy
+// (&r=), nejvýš 2× za 10 minut na fotku; když vyjde stejně (fotka má opravdu jednolitý
+// spodek, třeba logo na bílém), nechá se být. Čtení pixelů potřebuje crossorigin
+// u obrázku (úložiště posílá access-control-allow-origin: *).
+const FOTKA_PULKA_RADKU = 3          // ze 40 řádků zmenšeniny ≈ chybí 7,5 % fotky a víc
+const _fotkaCelaOk = new Set()       // adresy (i s &r=), které už prošly — při překreslení se nekontrolují znovu
+const _fotkaPulky = new Map()        // adresa z appky → { n, kdy } opakování kvůli useknutí
+function _fotkaJePulka(img) {
+  const c = document.createElement('canvas'); c.width = 30; c.height = 40
+  try {
+    const x = c.getContext('2d')
+    x.drawImage(img, 0, 0, 30, 40)
+    const d = x.getImageData(0, 0, 30, 40).data      // bez CORS hodí výjimku → nekontroluje se
+    let prazdnych = 0
+    for (let y = 39; y >= 0; y--) {
+      let mn = 765, mx = 0
+      for (let xx = 0; xx < 30; xx++) {
+        const k = (y * 30 + xx) * 4, s = d[k + 3] < 250 ? -1 : d[k] + d[k + 1] + d[k + 2]
+        if (s < mn) mn = s
+        if (s > mx) mx = s
+      }
+      if (mx - mn > 9) break                          // řádek s kresbou — fotka dole je
+      prazdnych++
+    }
+    return prazdnych >= FOTKA_PULKA_RADKU
+  } finally { c.width = 0; c.height = 0 }            // uvolní paměť plátna (Safari)
+}
+document.addEventListener('load', (e) => {
+  const img = e.target
+  if (!img || img.tagName !== 'IMG' || img.getAttribute('onerror') !== 'fotkaChyba(this)') return
+  const src = img.getAttribute('src') || ''
+  if (!src || src.startsWith('data:') || _fotkaCelaOk.has(src)) return
+  // Prohlíží se až po dekódování TÉHLE adresy: hned po přepnutí na &r= drží WebKit ve
+  // vykreslení ještě starou useknutou kresbu a kontrola by ji vzala za novou.
+  const hotovo = typeof img.decode === 'function' ? img.decode() : Promise.resolve()
+  hotovo.then(() => _fotkaZkontrolujPulku(img, src), () => {})
+}, true)
+function _fotkaZkontrolujPulku(img, src) {
+  try {
+    if (!img.isConnected || img.getAttribute('src') !== src || !img.complete || !(img.naturalWidth > 0)) return
+    let pulka = false
+    try { pulka = _fotkaJePulka(img) } catch (err) { _fotkaCelaOk.add(src); return }
+    if (!pulka) {
+      _fotkaCelaOk.add(src)
+      if (_fotkaCelaOk.size > 2000) _fotkaCelaOk.clear()
+      return
+    }
+    const zdroj = img.dataset.zdroj || _fotkaBezR(src)
+    const ted = Date.now()
+    const z = _fotkaPulky.get(zdroj)
+    const n = (z && ted - z.kdy < FOTKA_OKNO_MS) ? z.n : 0
+    if (n >= 2) { _fotkaCelaOk.add(src); return }     // potřetí stejně → taková fotka opravdu je
+    if (!_fotkaSmimeZkusit()) return                  // pojistka úložiště — zkusí se při dalším načtení
+    _fotkaZapocti()
+    _fotkaPulky.set(zdroj, { n: n + 1, kdy: ted })
+    if (_fotkaPulky.size > 300) _fotkaPulky.delete(_fotkaPulky.keys().next().value)
+    if (!img.dataset.p) img.dataset.p = _fotkaBezR(src)
+    if (!img.dataset.zdroj) img.dataset.zdroj = zdroj
+    // Useknutá adresa nesmí zůstat jako „ta, co se načetla" — další překreslení by ji vzalo znovu.
+    if (_fotkaNahrada.get(zdroj) === src) _fotkaNahrada.delete(zdroj)
+    img.onload = () => { delete img.dataset.cekam; _fotkaPamatuj(img) }
+    const nova = _fotkaSR(src)
+    // Kopie téže useknuté fotky ve stránce (Plán MMI ji kreslí v každém dni) jdou s ní.
+    for (const x of document.querySelectorAll('img[onerror="fotkaChyba(this)"]')) {
+      if (x === img || x.getAttribute('src') !== src) continue
+      if (!x.dataset.p) x.dataset.p = img.dataset.p
+      if (!x.dataset.zdroj) x.dataset.zdroj = zdroj
+      x.onload = () => { delete x.dataset.cekam; _fotkaPamatuj(x) }
+      x.src = nova
+    }
+    img.src = nova
+    denikChybZapis('fotky|pulka', 'Fotka v seznamu přišla jen zčásti — načtena znovu', { pokus: n + 1 }, { zdroj: 'auto', trida: 'varovani' })
+  } catch (err) { console.warn('[fotky] kontrola useknutí:', err && err.message) }
+}
 
 function fotkaDoSeznamu(url) {
   const u = String(url || '')
