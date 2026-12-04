@@ -19434,7 +19434,6 @@ setInterval(_fotkaHlidac, 2000)
 // spodek, třeba logo na bílém), nechá se být. Čtení pixelů potřebuje crossorigin
 // u obrázku (úložiště posílá access-control-allow-origin: *).
 const FOTKA_PULKA_RADKU = 3          // ze 40 řádků zmenšeniny ≈ chybí 7,5 % fotky a víc
-const _fotkaCelaOk = new Set()       // adresy (i s &r=), které už prošly — při překreslení se nekontrolují znovu
 const _fotkaPulky = new Map()        // adresa z appky → { n, kdy } opakování kvůli useknutí
 function _fotkaJePulka(img) {
   const c = document.createElement('canvas'); c.width = 30; c.height = 40
@@ -19442,7 +19441,9 @@ function _fotkaJePulka(img) {
     const x = c.getContext('2d')
     x.drawImage(img, 0, 0, 30, 40)
     const d = x.getImageData(0, 0, 30, 40).data      // bez CORS hodí výjimku → nekontroluje se
-    let prazdnych = 0
+    // Nedokreslený zbytek je JEDNA barva přes všechny spodní řádky — svislý barevný
+    // přechod (každý řádek jinak) za useknutí nepočítat (Codex 4. 12.).
+    let prazdnych = 0, barva = null
     for (let y = 39; y >= 0; y--) {
       let mn = 765, mx = 0
       for (let xx = 0; xx < 30; xx++) {
@@ -19451,6 +19452,8 @@ function _fotkaJePulka(img) {
         if (s > mx) mx = s
       }
       if (mx - mn > 9) break                          // řádek s kresbou — fotka dole je
+      if (barva === null) barva = mn
+      else if (Math.abs(mn - barva) > 9) break        // jiná barva než řádek pod ním → přechod, ne díra
       prazdnych++
     }
     return prazdnych >= FOTKA_PULKA_RADKU
@@ -19460,7 +19463,9 @@ document.addEventListener('load', (e) => {
   const img = e.target
   if (!img || img.tagName !== 'IMG' || img.getAttribute('onerror') !== 'fotkaChyba(this)') return
   const src = img.getAttribute('src') || ''
-  if (!src || src.startsWith('data:') || _fotkaCelaOk.has(src)) return
+  // Kontroluje se při KAŽDÉM načtení, i adresa, která dřív prošla — nové stažení téže adresy
+  // může přijít useknuté (Codex 4. 12.). Kontrola je malá (30×40), seznam ji snese.
+  if (!src || src.startsWith('data:')) return
   // Prohlíží se až po dekódování TÉHLE adresy: hned po přepnutí na &r= drží WebKit ve
   // vykreslení ještě starou useknutou kresbu a kontrola by ji vzala za novou.
   const hotovo = typeof img.decode === 'function' ? img.decode() : Promise.resolve()
@@ -19470,12 +19475,8 @@ function _fotkaZkontrolujPulku(img, src) {
   try {
     if (!img.isConnected || img.getAttribute('src') !== src || !img.complete || !(img.naturalWidth > 0)) return
     let pulka = false
-    try { pulka = _fotkaJePulka(img) } catch (err) { _fotkaCelaOk.add(src); return }
-    if (!pulka) {
-      _fotkaCelaOk.add(src)
-      if (_fotkaCelaOk.size > 2000) _fotkaCelaOk.clear()
-      return
-    }
+    try { pulka = _fotkaJePulka(img) } catch (err) { return }   // bez CORS nejde číst → nekontroluje se
+    if (!pulka) return
     const zdroj = img.dataset.zdroj || _fotkaBezR(src)
     const ted = Date.now()
     const z = _fotkaPulky.get(zdroj)
@@ -19485,10 +19486,12 @@ function _fotkaZkontrolujPulku(img, src) {
     const n = (z && ted - z.kdy < (z.n >= 2 ? 6 : 1) * FOTKA_OKNO_MS) ? z.n : 0
     // Useknutá fotka má complete = true, hlídač zaseknutých ji nevidí — kontrola se proto
     // sama zopakuje později i v seznamu, který se nepřekreslí (Codex 4. 12., kolo 1 a 2).
+    // Značka nese adresu, ke které časovač patří: když obrázek mezitím přejde na jinou
+    // adresu, nová si naplánuje vlastní kontrolu (Codex 4. 12.).
     const pozdeji = (ms) => {
-      if (img.dataset.pulkaCeka) return
-      img.dataset.pulkaCeka = '1'
-      setTimeout(() => { delete img.dataset.pulkaCeka; _fotkaZkontrolujPulku(img, src) }, ms)
+      if (img.dataset.pulkaCeka === src) return
+      img.dataset.pulkaCeka = src
+      setTimeout(() => { if (img.dataset.pulkaCeka === src) delete img.dataset.pulkaCeka; _fotkaZkontrolujPulku(img, src) }, ms)
     }
     if (n >= 2) {
       if (_fotkaNahrada.get(zdroj) === src) _fotkaNahrada.delete(zdroj)
